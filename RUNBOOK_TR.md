@@ -201,8 +201,8 @@ python -m unittest tests.test_arcface.ArcFaceTests -v
 python -m unittest tests.test_edgecam_diagnostics -v
 ```
 
-Beklenen toplam test sayısı 74'tür. Windows'taki PyTorch'suz geliştirme
-ortamında 65 test geçer ve 9 PyTorch/CUDA testi atlanır. Ubuntu GPU ortamında atlama olmamalıdır.
+Beklenen toplam test sayısı 78'dir. Windows'taki PyTorch'suz geliştirme
+ortamında 69 test geçer ve 9 PyTorch/CUDA testi atlanır. Ubuntu GPU ortamında atlama olmamalıdır.
 
 İlk çalışma için, sabit seed ile seçilen ve iki sınıfı da içeren 8 görüntülük küçük alt küme:
 
@@ -751,6 +751,16 @@ her biri için üç çözünürlük düzeltmesi yayımladı. Bağlantıdaki ZIP 
 olarak kaydedin. Çıkartılan dizinde yalnız yayımlanan 27 TIFF olmalı.
 İç içe ZIP sarmalayıcı dizini desteklenir. Kaynak `Coverage/mask` dizini ayrı kalır.
 
+Ubuntu'daki dosya kontrolünde bu paketin düzeltilmiş `95copy.tif` ve `95paste.tif`
+maskeleri 578×314, `95.tif`, `95t.tif` ve düzeltilmiş `95forged.tif` ise 579×314
+çıktı (genişlik × yükseklik). Bu iki yardımcı anotasyon için istisna yalnız bu
+dosya adları, yayımlanan override kaynağı ve bu kesin boyut çiftiyle geçerlidir.
+Boyut farkı raporda korunur. `95forged.tif` dahil 100 `forged` maskesinin tam
+boyutu zorunludur. Piksel metrikleri bu maskelerden üretilen 100 sahte örneğin
+PNG ground-truth'larını kullanır.
+
+ZIP daha önce çıkarıldıysa önceki dizini kullanın ve açma adımını atlayın.
+
 ```bash
 cd ~/Desktop/ClassActivationMap
 git pull --ff-only
@@ -769,8 +779,8 @@ bash scripts/run_coverage_baseline.sh --prepare-only
 Hazırlayıcı `scripts/prepare_coverage_hifi.py` için karşılık gelen CLI seçeneği
 `--mask-override-root`. Override belirtilmezse ham boyut uyuşmazlığı hatadır.
 Override belirtilirse betik 27 tam dosya adını ve eşleşen görüntü boyutlarını
-doğrular. 200 görüntüyü ve 300 ham maskeyi okur, 300 etkin maskenin hizalı
-olduğunu kontrol eder. Her rol için özgün TIFF çözünürlüğü ve SHA256, kullanılan
+doğrular. 200 görüntüyü, 300 ham maskeyi ve seçilen 300 anotasyonun boyutunu
+denetler. Her rol için özgün TIFF çözünürlüğü ve SHA256, kullanılan
 düzeltmenin çözünürlüğü ve SHA256 ve kaynak bağlantıları hazırlama JSON'una
 kaydedilir. SHA256 özetleri kullanılan yerel dosyaların parmak izleridir.
 Maskeler doğal boyutta PIL gri tonunda `>=128` ile 0/255 PNG yapılır. Özgün
@@ -785,11 +795,18 @@ içinde `error_count=0`, `rows=200`, `empty_authentic_mask_count=100`,
 ve alan oranlarını kaydeder.
 JSON'da `images_resolution_checked=200`, `raw_masks_resolution_checked=300`,
 `effective_masks_resolution_checked=300` ve `mask_override_count=27` beklenir.
+Yukarıdaki iki uyuşmazlık bulunan pakette build ve audit raporu
+`ground_truth_masks_dimension_valid=100`, `auxiliary_masks_dimension_valid=198`,
+`documented_auxiliary_size_exceptions=2` ve `exception_files=["95copy.tif","95paste.tif"]`
+göstermeli. Ayrıntılarda her dosyanın boyutu, kaynak bağlantısı ve SHA256'sı bulunur.
+Audit bu özeti aynı manifest SHA256'sına ait build raporundan alır ve kendi
+okuduğu sahte GT boyut sayısıyla karşılaştırır.
 Aynı dizindeki `coverage_hifi_test_build_corrected_previews/` altında dokuz
 düzeltilen çiftin özgün ve sahte görüntüsünü, `forged` GT bindirmesini ve RGB farkını
 kontrol edin. `coverage_hifi_test_build_previews/` genel 12 örneği içerir.
 Başarılı hazırlama ve audit sonrası terminaldeki `Corrected build SHA256` satırını
-saklayın. Polarite kontrolü belirsiz bir çift bulursa hazırlama durur ve görseli
+saklayın. Bu güncellemeden sonra üretilen yeni SHA256 ile onay verin.
+Polarite kontrolü belirsiz bir çift bulursa hazırlama durur ve görseli
 `coverage_hifi_test_build_rejected_previews/` altında bırakır.
 
 ### 13.2 Tam test ve devam ettirme

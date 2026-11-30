@@ -2,13 +2,33 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-from edge_finer_research.data.manifest import read_manifest, validate_manifest
+from edge_finer_research.data.manifest import read_manifest, sha256_file, validate_manifest
+
+
+def coverage_build_summary(path: Path, manifest: Path) -> dict:
+    content = path.read_bytes()
+    build = json.loads(content)
+    if build["dataset"] != "coverage_hifi_test" or build["selected_role"] != "forged":
+        raise ValueError("expected COVERAGE build report with forged ground truth")
+    if build["manifest_sha256"] != sha256_file(manifest):
+        raise ValueError("COVERAGE build report belongs to a different manifest SHA256")
+    fields = (
+        "selected_role", "images_resolution_checked", "raw_masks_resolution_checked",
+        "effective_masks_resolution_checked", "ground_truth_masks_dimension_valid",
+        "auxiliary_masks_dimension_valid", "documented_auxiliary_size_exceptions",
+        "exception_files", "auxiliary_size_exceptions",
+    )
+    return {
+        **{key: build[key] for key in fields},
+        "coverage_build_sha256": hashlib.sha256(content).hexdigest(),
+    }
 
 
 def main() -> None:
@@ -26,6 +46,8 @@ def main() -> None:
                         metavar=("AUTHENTIC", "TAMPERED"))
     parser.add_argument("--require-label-masks", action="store_true",
                         help="Require decoded native-size images, unique paths, and empty real/mixed fake binary masks")
+    parser.add_argument("--coverage-build-report", type=Path,
+                        help="Include the source mask audit from the matching COVERAGE build report")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     rows = read_manifest(args.manifest)
@@ -41,6 +63,7 @@ def main() -> None:
     mixed_mask_count = 0
     empty_authentic_mask_count = 0
     mixed_tampered_mask_count = 0
+    tampered_masks_dimension_valid = 0
     seen_images: set[Path] = set()
     seen_masks: set[Path] = set()
 
@@ -84,7 +107,9 @@ def main() -> None:
         mixed_mask_count += int(is_mixed)
         empty_authentic_mask_count += int(row.label == 0 and is_empty)
         mixed_tampered_mask_count += int(row.label == 1 and is_mixed and is_binary)
-        if mask.shape != (row.height, row.width):
+        dimensions_match = mask.shape == (row.height, row.width)
+        tampered_masks_dimension_valid += int(row.label == 1 and dimensions_match)
+        if not dimensions_match:
             issues.append(
                 {
                     "level": "error",
@@ -144,6 +169,14 @@ def main() -> None:
     ] != args.expected_label_counts:
         error("__manifest__", f"expected label counts {args.expected_label_counts}, "
                               f"found {[labels[0], labels[1]]}")
+    coverage = {}
+    if args.coverage_build_report is not None:
+        try:
+            coverage = coverage_build_summary(args.coverage_build_report, args.manifest)
+            if coverage["ground_truth_masks_dimension_valid"] != tampered_masks_dimension_valid:
+                error("__manifest__", "COVERAGE build and decoded forged GT dimension counts differ")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            error("__manifest__", f"Invalid COVERAGE build report: {exc}")
     serialized = [issue.__dict__ if hasattr(issue, "__dict__") else issue for issue in issues]
     error_count = sum(issue["level"] == "error" for issue in serialized)
     report = {
@@ -160,6 +193,7 @@ def main() -> None:
         "mask_foreground_fraction_max": max(foreground_fractions, default=None),
         "error_count": error_count,
         "issues": serialized,
+        **coverage,
     }
     if args.output is not None:
         if args.output.exists():

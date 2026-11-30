@@ -44,12 +44,13 @@ class CoverageTests(unittest.TestCase):
         if numbers is None:
             numbers = range(1, count + 1)
         for number in numbers:
-            authentic = np.full((12, 16, 3), number, np.uint8)
+            shape = (314, 579) if number == 95 else (12, 16)
+            authentic = np.full((*shape, 3), number, np.uint8)
             fake = authentic.copy()
             fake[3:6, 8:11] = 200
             Image.fromarray(authentic).save(self.data / "image" / f"{number}.tiff")
             Image.fromarray(fake).save(self.data / "image" / f"{number}t.TIF")
-            target = np.zeros((12, 16), np.uint8)
+            target = np.zeros(shape, np.uint8)
             target[3:6, 8:11] = 128
             target[2, 8] = 127
             Image.fromarray(target).save(self.data / "mask" / f"{number}forged.tif")
@@ -91,7 +92,7 @@ class CoverageTests(unittest.TestCase):
             "audit_manifest", "--manifest", self.manifest, "--image-root", self.data,
             "--mask-root", self.masks, "--verify-hashes", "--require-label-masks",
             "--expected-rows", pairs * 2, "--expected-split", "test", "--expected-label-counts",
-            pairs, pairs, "--output", report,
+            pairs, pairs, "--coverage-build-report", self.build, "--output", report,
         )
         return json.loads(report.read_text(encoding="utf-8"))
 
@@ -231,6 +232,106 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(audit["error_count"], 0)
         self.assertEqual(audit["empty_authentic_mask_count"], 100)
         self.assertEqual(audit["mixed_tampered_mask_count"], 100)
+        self.assertEqual(audit["auxiliary_masks_dimension_valid"], 200)
+        self.assertEqual(audit["documented_auxiliary_size_exceptions"], 0)
+
+    def test_95_published_auxiliaries_are_reported_and_95_forged_is_evaluated(self):
+        overrides, payload = self.correction_fixture(full=True)
+        fixed_hashes = {}
+        for role in ("copy", "paste"):
+            path = payload / f"95{role}.tif"
+            auxiliary = Image.new("L", (578, 314), 255)
+            auxiliary.save(path)
+            fixed_hashes[path.name] = sha256_file(path)
+        self.prepare(100, overrides)
+        build = json.loads(self.build.read_text(encoding="utf-8"))
+        audit = self.audit(100)
+        for report in (build, audit):
+            self.assertEqual(report["images_resolution_checked"], 200)
+            self.assertEqual(report["raw_masks_resolution_checked"], 300)
+            self.assertEqual(report["effective_masks_resolution_checked"], 300)
+            self.assertEqual(report["ground_truth_masks_dimension_valid"], 100)
+            self.assertEqual(report["auxiliary_masks_dimension_valid"], 198)
+            self.assertEqual(report["documented_auxiliary_size_exceptions"], 2)
+            self.assertEqual(report["exception_files"], ["95copy.tif", "95paste.tif"])
+            for item in report["auxiliary_size_exceptions"]:
+                self.assertEqual(item["sha256"], fixed_hashes[item["file"]])
+                self.assertEqual(item["mask_shape_hw"], [314, 578])
+                self.assertEqual(item["image_shape_hw"], [314, 579])
+                self.assertEqual(item["source"], "published_override")
+                self.assertIn("1kZWnj5oWjIOC4oOBRAkXjvmWohao7zrk", item["source_url"])
+                self.assertFalse(item["matches_image_resolution"])
+                self.assertFalse(item["used_for_pixel_evaluation"])
+        self.assertEqual(audit["error_count"], 0)
+        self.assertEqual(audit["coverage_build_sha256"], sha256_file(self.build))
+        pair95 = build["pairs"][94]["mask_roles"]
+        for role in ("copy", "paste"):
+            self.assertTrue(pair95[role]["documented_auxiliary_size_exception"])
+            self.assertFalse(pair95[role]["override"]["matches_image_resolution"])
+        self.assertTrue(pair95["forged"]["used_for_pixel_evaluation"])
+        self.assertTrue(pair95["forged"]["override"]["matches_image_resolution"])
+        for filename, expected in fixed_hashes.items():
+            self.assertEqual(sha256_file(payload / filename), expected)
+
+        predictions = self.root / "predictions"
+        predictions.mkdir()
+        revised = {str(pair) for pair in REVISED_IDS}
+        for row in read_manifest(self.manifest):
+            if row.label:
+                source = payload if row.source_ids in revised else self.data / "mask"
+                with Image.open(source / f"{row.source_ids}forged.tif") as forged:
+                    np.save(predictions / f"{row.sample_id}__post_sop.npy", np.asarray(forged) >= 128)
+        output = self.root / "eval"
+        run_script(
+            "evaluate", "--manifest", self.manifest, "--mask-root", self.masks,
+            "--prediction-dir", predictions, "--output-dir", output, "--split", "test",
+            "--prediction-suffix", "__post_sop.npy", "--pixel-scope", "fake", "--skip-image-metrics",
+        )
+        with (output / "per_image.csv").open(newline="", encoding="utf-8") as handle:
+            scores = {row["sample_id"]: row for row in csv.DictReader(handle)}
+        self.assertEqual(len(scores), 100)
+        self.assertEqual(float(scores["coverage_hifi_test__95t"]["iou"]), 1.0)
+        self.assertTrue(all(float(row["pixel_f1"]) == 1.0 for row in scores.values()))
+
+    def test_95_exception_rejects_other_shapes_and_forged_mismatch(self):
+        overrides, payload = self.correction_fixture()
+        for filename, size in [
+            ("95copy.tif", (577, 314)),
+            ("95paste.tif", (578, 313)),
+            ("95forged.tif", (578, 314)),
+            ("41copy.tif", (15, 12)),
+        ]:
+            with self.subTest(filename=filename, size=size):
+                path = payload / filename
+                content = path.read_bytes()
+                Image.new("L", size).save(path)
+                with self.assertRaisesRegex(ValueError, f"Override mask/image size mismatch: .*{filename}"):
+                    self.prepare(len(REVISED_IDS), overrides)
+                path.write_bytes(content)
+        for filename in ("95.tiff", "95t.TIF"):
+            Image.new("RGB", (578, 314)).save(self.data / "image" / filename)
+        Image.new("L", (577, 314)).save(payload / "95copy.tif")
+        with self.assertRaisesRegex(ValueError, r"Override mask/image size mismatch: .*95copy\.tif"):
+            self.prepare(len(REVISED_IDS), overrides)
+        self.assertFalse(self.manifest.exists())
+
+    def test_95_raw_auxiliary_mismatch_is_not_exempt(self):
+        self.fixture(numbers=(95,))
+        Image.new("L", (578, 314)).save(self.data / "mask" / "95copy.tif")
+        with self.assertRaisesRegex(ValueError, r"Mask/image size mismatch: .*95copy\.tif"):
+            self.prepare()
+        self.assertFalse(self.manifest.exists())
+
+    def test_audit_rejects_build_for_different_manifest(self):
+        self.fixture()
+        self.prepare()
+        build = json.loads(self.build.read_text(encoding="utf-8"))
+        build["manifest_sha256"] = "0" * 64
+        self.build.write_text(json.dumps(build), encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "Manifest audit found"):
+            self.audit()
+        audit = json.loads((self.root / "audit.json").read_text(encoding="utf-8"))
+        self.assertIn("different manifest SHA256", audit["issues"][0]["message"])
 
     def test_audit_rejects_modified_authentic_mask(self):
         self.fixture()

@@ -79,7 +79,8 @@ run() {
   "$python_bin" scripts/audit_manifest.py \
     --manifest "$manifest" --image-root "$dataset_root" --mask-root "$mask_root" \
     --verify-hashes --require-label-masks --expected-rows 200 --expected-split test \
-    --expected-label-counts 100 100 --output "$log_dir/audit.json"
+    --expected-label-counts 100 100 --coverage-build-report "$build_report" \
+    --output "$log_dir/audit.json"
   if [[ -n "$fix_root" ]]; then
     stage=review
     local actual_digest

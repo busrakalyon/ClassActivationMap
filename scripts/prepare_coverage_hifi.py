@@ -21,6 +21,9 @@ MASK_ROLES = ("copy", "forged", "paste")
 CORRECTED_PAIR_IDS = ("41", "48", "55", "56", "57", "58", "59", "61", "95")
 CORRECTION_DOC = "https://github.com/SunnyHaze/IML-Dataset-Corrections#23-coverage-dataset"
 CORRECTION_DOWNLOAD = "https://drive.google.com/file/d/1kZWnj5oWjIOC4oOBRAkXjvmWohao7zrk/view"
+PAIR_95_AUXILIARY_FILES = {"copy": "95copy.tif", "paste": "95paste.tif"}
+PAIR_95_IMAGE_SHAPE_HW = (314, 579)
+PAIR_95_AUXILIARY_SHAPE_HW = (314, 578)
 
 
 def tiff_inventory(directory: Path) -> dict[str, Path]:
@@ -157,7 +160,15 @@ def inspect_masks(
             values, mode = read_tiff(correction, "L")
             selected = mask_details(correction, override_root, values, mode, image_shape)
             selected_path = correction
-        if values.shape != image_shape:
+        # These two published overrides still lack one column in the tested HiFi archive.
+        size_exception = (
+            pair_id == "95"
+            and correction is not None
+            and correction.name == PAIR_95_AUXILIARY_FILES.get(role)
+            and image_shape == PAIR_95_IMAGE_SHAPE_HW
+            and values.shape == PAIR_95_AUXILIARY_SHAPE_HW
+        )
+        if not selected["matches_image_resolution"] and not size_exception:
             kind = "Mask" if correction is None else "Override mask"
             hint = (
                 " Use the published corrections with --mask-override-root."
@@ -165,8 +176,13 @@ def inspect_masks(
             )
             raise ValueError(f"{kind}/image size mismatch: {selected_path} "
                              f"({values.shape} vs {image_shape}).{hint}")
-        details[role] = {"raw": raw, "override": selected if correction is not None else None,
-                         "used_source": "published_override" if correction is not None else "hifi_raw"}
+        details[role] = {
+            "raw": raw,
+            "override": selected if correction is not None else None,
+            "used_source": "published_override" if correction is not None else "hifi_raw",
+            "used_for_pixel_evaluation": role == "forged",
+            "documented_auxiliary_size_exception": size_exception,
+        }
         if role == "forged":
             gt = values >= 128
     if gt is None or not gt.any() or gt.all():
@@ -243,6 +259,10 @@ def prepare(
     previews = {}
     correction_hashes = {}
     raw_resolution_mismatches = []
+    raw_masks_checked = 0
+    gt_dimension_valid = 0
+    auxiliary_dimension_valid = 0
+    auxiliary_size_exceptions = []
     for idx, (pair_id, authentic, fake, paths) in enumerate(pairs):
         original_pixels, _ = read_tiff(authentic, "RGB")
         fake_pixels, _ = read_tiff(fake, "RGB")
@@ -250,11 +270,32 @@ def prepare(
             pair_id, paths, original_pixels, fake_pixels, root=root,
             override_root=override_root, overrides=overrides,
         )
-        for item in details.values():
+        for role, item in details.items():
+            raw_masks_checked += 1
             if not item["raw"]["matches_image_resolution"]:
                 raw_resolution_mismatches.append(item["raw"]["relative_path"])
-            if item["override"] is not None:
-                correction_hashes[item["override"]["file"]] = item["override"]["sha256"]
+            correction = item["override"]
+            if correction is not None:
+                correction_hashes[correction["file"]] = correction["sha256"]
+            selected = correction if correction is not None else item["raw"]
+            if role == "forged":
+                gt_dimension_valid += int(selected["matches_image_resolution"])
+            elif selected["matches_image_resolution"]:
+                auxiliary_dimension_valid += 1
+            elif item["documented_auxiliary_size_exception"]:
+                auxiliary_size_exceptions.append({
+                    "pair_id": pair_id,
+                    "role": role,
+                    "file": selected["file"],
+                    "relative_path": selected["relative_path"],
+                    "sha256": selected["sha256"],
+                    "source": "published_override",
+                    "source_url": CORRECTION_DOWNLOAD,
+                    "mask_shape_hw": selected["shape_hw"],
+                    "image_shape_hw": list(fake_pixels.shape[:2]),
+                    "matches_image_resolution": selected["matches_image_resolution"],
+                    "used_for_pixel_evaluation": False,
+                })
         authentic_hash, fake_hash = sha256_file(authentic), sha256_file(fake)
         supported = details["forged"]["polarity_supported"]
         if not supported:
@@ -321,17 +362,26 @@ def prepare(
 
     for path, panel in previews.items():
         publish_png(path, panel)
+    publish(manifest, lambda temporary: write_manifest(rows, temporary))
     report = {
         "dataset": DATASET, "rows": len(rows), "split_counts": {"test": len(rows)},
         "label_counts": {"0": len(pairs), "1": len(pairs)},
         "dataset_root": str(root), "mask_root": str(mask_root.resolve()),
+        "manifest_sha256": sha256_file(manifest),
         "source_revision": revision, "selected_role": "forged",
         "source": "HiFi-IFDL evaluation archive",
         "raw_source_url": "https://github.com/CHELSEA234/HiFi_IFDL#usage-on-manipulation-localization-eg-columbia-coverage-casia-nist16-and-imd2020",
         "fake_list_sha256": fake_list_sha256,
         "images_resolution_checked": len(rows),
-        "raw_masks_resolution_checked": len(pairs) * len(MASK_ROLES),
-        "effective_masks_resolution_checked": len(pairs) * len(MASK_ROLES),
+        "raw_masks_resolution_checked": raw_masks_checked,
+        "effective_masks_resolution_checked": (
+            gt_dimension_valid + auxiliary_dimension_valid + len(auxiliary_size_exceptions)
+        ),
+        "ground_truth_masks_dimension_valid": gt_dimension_valid,
+        "auxiliary_masks_dimension_valid": auxiliary_dimension_valid,
+        "documented_auxiliary_size_exceptions": len(auxiliary_size_exceptions),
+        "exception_files": [item["file"] for item in auxiliary_size_exceptions],
+        "auxiliary_size_exceptions": auxiliary_size_exceptions,
         "raw_mask_resolution_mismatches": raw_resolution_mismatches,
         "mask_override_count": len(overrides),
         "mask_override": {
@@ -348,7 +398,6 @@ def prepare(
         "preview_dir": str(preview_root.resolve()), "preview_count": len(preview_indices),
         "pairs": reports,
     }
-    publish(manifest, lambda temporary: write_manifest(rows, temporary))
     publish(metadata, lambda temporary: temporary.write_bytes(
         (json.dumps(report, indent=2) + "\n").encode("utf-8")
     ))
