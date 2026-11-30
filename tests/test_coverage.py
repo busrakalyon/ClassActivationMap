@@ -13,10 +13,11 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from edge_finer_research.data.manifest import read_manifest
+from edge_finer_research.data.manifest import read_manifest, sha256_file
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+REVISED_IDS = (41, 48, 55, 56, 57, 58, 59, 61, 95)
 
 
 def run_script(name, *args):
@@ -38,9 +39,11 @@ class CoverageTests(unittest.TestCase):
         self.manifest = self.root / "manifest.csv"
         self.build = self.root / "build.json"
 
-    def fixture(self, count=1):
+    def fixture(self, count=1, *, numbers=None):
         fake_list = []
-        for number in range(1, count + 1):
+        if numbers is None:
+            numbers = range(1, count + 1)
+        for number in numbers:
             authentic = np.full((12, 16, 3), number, np.uint8)
             fake = authentic.copy()
             fake[3:6, 8:11] = 200
@@ -58,12 +61,29 @@ class CoverageTests(unittest.TestCase):
         (self.data / "fake.txt").write_text("\n".join(reversed(fake_list)), encoding="utf-8")
         (self.data / "image" / "Thumbs.db").touch()
 
-    def prepare(self, pairs=1):
+    def prepare(self, pairs=1, overrides=None):
+        override_args = ["--mask-override-root", overrides] if overrides is not None else []
         run_script(
             "prepare_coverage_hifi", "--dataset-root", self.data, "--output-mask-root", self.masks,
             "--output-manifest", self.manifest, "--metadata-output", self.build,
-            "--expected-count", pairs * 2,
+            "--expected-count", pairs * 2, *override_args,
         )
+
+    def correction_fixture(self, *, full=False):
+        if full:
+            self.fixture(100)
+        else:
+            self.fixture(numbers=REVISED_IDS)
+        overrides = self.root / "fixes"
+        payload = overrides / "COVERAGE revised masks"
+        payload.mkdir(parents=True)
+        for pair in REVISED_IDS:
+            for role in ("copy", "forged", "paste"):
+                stem = f"{pair}{role}"
+                raw = next((self.data / "mask").glob(stem + ".tif*"))
+                shutil.copyfile(raw, payload / f"{stem}.tif")
+                Image.new("L", (19, 12), 0).save(raw)
+        return overrides, payload
 
     def audit(self, pairs=1, filename="audit.json"):
         report = self.root / filename
@@ -138,6 +158,79 @@ class CoverageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "polarity ambiguous or inverted"):
             self.prepare()
         self.assertFalse(self.manifest.exists())
+
+    def test_documented_size_mismatch_requires_explicit_override(self):
+        self.correction_fixture()
+        with self.assertRaisesRegex(ValueError, r"Mask/image size mismatch: .*41copy\.tif"):
+            self.prepare(len(REVISED_IDS))
+        self.assertFalse(self.manifest.exists())
+
+    def test_incomplete_published_override_set_is_rejected(self):
+        overrides, payload = self.correction_fixture()
+        (payload / "41copy.tif").unlink()
+        with self.assertRaisesRegex(ValueError, r"Missing published override TIFFs.*41copy\.tif"):
+            self.prepare(len(REVISED_IDS), overrides)
+        self.assertFalse(self.manifest.exists())
+
+    def test_unexpected_override_role_or_pair_is_rejected(self):
+        overrides, payload = self.correction_fixture()
+        for filename in ("42forged.tif", "41source.tif"):
+            with self.subTest(filename=filename):
+                extra = payload / filename
+                shutil.copyfile(payload / "41copy.tif", extra)
+                with self.assertRaisesRegex(ValueError, f"Unexpected override TIFF: .*{filename}"):
+                    self.prepare(len(REVISED_IDS), overrides)
+                extra.unlink()
+        self.assertFalse(self.manifest.exists())
+
+    def test_override_with_wrong_size_or_non_tiff_content_is_rejected(self):
+        overrides, payload = self.correction_fixture()
+        wrong = payload / "41copy.tif"
+        Image.new("L", (19, 12)).save(wrong)
+        with self.assertRaisesRegex(ValueError, r"Override mask/image size mismatch: .*41copy\.tif"):
+            self.prepare(len(REVISED_IDS), overrides)
+        Image.new("L", (16, 12)).save(wrong, format="PNG")
+        with self.assertRaisesRegex(ValueError, r"Expected single-frame TIFF: .*41copy\.tif"):
+            self.prepare(len(REVISED_IDS), overrides)
+        self.assertFalse(self.manifest.exists())
+
+    def test_corrected_dataset_audits_all_images_and_masks_with_provenance(self):
+        overrides, payload = self.correction_fixture(full=True)
+        original = self.data / "mask" / "41copy.tif"
+        original_hash = sha256_file(original)
+        self.prepare(100, overrides)
+        self.prepare(100, overrides)
+        report = json.loads(self.build.read_text(encoding="utf-8"))
+        self.assertEqual(report["selected_role"], "forged")
+        self.assertEqual(report["images_resolution_checked"], 200)
+        self.assertEqual(report["raw_masks_resolution_checked"], 300)
+        self.assertEqual(report["effective_masks_resolution_checked"], 300)
+        self.assertEqual(len(report["raw_mask_resolution_mismatches"]), 27)
+        self.assertEqual(report["mask_override_count"], 27)
+        fixed = report["mask_override"]
+        self.assertEqual(fixed["pair_ids"], list(map(str, REVISED_IDS)))
+        self.assertEqual(fixed["sha256_by_filename"]["41copy.tif"], sha256_file(payload / "41copy.tif"))
+        self.assertEqual({path.name for path in Path(fixed["corrected_preview_dir"]).glob("*.png")},
+                         {f"pair_{pair}.png" for pair in REVISED_IDS})
+        pair = report["pairs"][40]
+        self.assertEqual(pair["pair_id"], "41")
+        self.assertEqual(pair["images"][1]["sha256"], sha256_file(self.data / "image/41t.TIF"))
+        copy = pair["mask_roles"]["copy"]
+        self.assertEqual(copy["raw"]["sha256"], original_hash)
+        self.assertEqual(copy["raw"]["shape_hw"], [12, 19])
+        self.assertFalse(copy["raw"]["matches_image_resolution"])
+        self.assertEqual(copy["override"]["shape_hw"], [12, 16])
+        self.assertTrue(copy["override"]["matches_image_resolution"])
+        self.assertEqual(copy["used_source"], "published_override")
+        self.assertIsNone(report["pairs"][0]["mask_roles"]["forged"]["override"])
+        self.assertEqual(sha256_file(original), original_hash)
+        row = next(row for row in read_manifest(self.manifest) if row.sample_id.endswith("__41t"))
+        with Image.open(self.masks / row.mask_relpath) as derived, Image.open(payload / "41forged.tif") as fixed_gt:
+            np.testing.assert_array_equal(np.asarray(derived) > 0, np.asarray(fixed_gt) >= 128)
+        audit = self.audit(100)
+        self.assertEqual(audit["error_count"], 0)
+        self.assertEqual(audit["empty_authentic_mask_count"], 100)
+        self.assertEqual(audit["mixed_tampered_mask_count"], 100)
 
     def test_audit_rejects_modified_authentic_mask(self):
         self.fixture()

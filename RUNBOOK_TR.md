@@ -201,8 +201,8 @@ python -m unittest tests.test_arcface.ArcFaceTests -v
 python -m unittest tests.test_edgecam_diagnostics -v
 ```
 
-Beklenen toplam test sayısı 69'dur. Windows'taki PyTorch'suz geliştirme
-ortamında 60 test geçer ve 9 PyTorch/CUDA testi atlanır. Ubuntu GPU ortamında atlama olmamalıdır.
+Beklenen toplam test sayısı 74'tür. Windows'taki PyTorch'suz geliştirme
+ortamında 65 test geçer ve 9 PyTorch/CUDA testi atlanır. Ubuntu GPU ortamında atlama olmamalıdır.
 
 İlk çalışma için, sabit seed ile seçilen ve iki sınıfı da içeren 8 görüntülük küçük alt küme:
 
@@ -740,13 +740,25 @@ paketinin resmî dosyalarla bayt eşdeğerliği doğrulanmış değildir.
 - [COVERAGE makalesi ve Şekil 1](https://stefan.winklerbros.net/Publications/icip2016b.pdf)
 - [HiFi-IFDL ValCoverage](https://github.com/CHELSEA234/HiFi_IFDL/blob/main/utils/load_edata.py#L122-L143)
 - [Zhou vd., EdgeCAM (2024)](https://doi.org/10.1016/j.eswa.2024.123501)
+- [SunnyHaze COVERAGE düzeltme listesi](https://github.com/SunnyHaze/IML-Dataset-Corrections#23-coverage-dataset)
+- [COVERAGE revised masks.zip](https://drive.google.com/file/d/1kZWnj5oWjIOC4oOBRAkXjvmWohao7zrk/view)
 
 ### 13.1 Hazırlama ve audit
+
+SunnyHaze, 41, 48, 55, 56, 57, 58, 59, 61 ve 95 numaralı çiftlerin
+her biri için üç çözünürlük düzeltmesi yayımladı. Bağlantıdaki ZIP dosyasını
+`$HOME/edgecam_data/downloads/coverage_mask_fixes/COVERAGE revised masks.zip`
+olarak kaydedin. Çıkartılan dizinde yalnız yayımlanan 27 TIFF olmalı.
+İç içe ZIP sarmalayıcı dizini desteklenir. Kaynak `Coverage/mask` dizini ayrı kalır.
 
 ```bash
 cd ~/Desktop/ClassActivationMap
 git pull --ff-only
 source .venv/bin/activate
+export COVERAGE_MASK_FIX_ROOT="$HOME/edgecam_data/downloads/coverage_mask_fixes/extracted"
+mkdir -p "$COVERAGE_MASK_FIX_ROOT"
+unzip -n "$HOME/edgecam_data/downloads/coverage_mask_fixes/COVERAGE revised masks.zip" \
+  -d "$COVERAGE_MASK_FIX_ROOT" -x '__MACOSX/*'
 python -m unittest discover -s tests -v
 bash scripts/run_coverage_baseline.sh --prepare-only
 ```
@@ -754,7 +766,13 @@ bash scripts/run_coverage_baseline.sh --prepare-only
 Çıktılar `manifests/coverage_hifi_test.csv` ve
 `$HOME/edgecam_data/derived_masks/coverage_hifi_png/` altında oluşur. İsteğe bağlı
 `COVERAGE_ROOT` ve `COVERAGE_MASK_ROOT` ortam değişkenleri bu iki kökü ayarlar.
-Hazırlayıcı `scripts/prepare_coverage_hifi.py` beş CLI seçeneğiyle tek başına da çalışır.
+Hazırlayıcı `scripts/prepare_coverage_hifi.py` için karşılık gelen CLI seçeneği
+`--mask-override-root`. Override belirtilmezse ham boyut uyuşmazlığı hatadır.
+Override belirtilirse betik 27 tam dosya adını ve eşleşen görüntü boyutlarını
+doğrular. 200 görüntüyü ve 300 ham maskeyi okur, 300 etkin maskenin hizalı
+olduğunu kontrol eder. Her rol için özgün TIFF çözünürlüğü ve SHA256, kullanılan
+düzeltmenin çözünürlüğü ve SHA256 ve kaynak bağlantıları hazırlama JSON'una
+kaydedilir. SHA256 özetleri kullanılan yerel dosyaların parmak izleridir.
 Maskeler doğal boyutta PIL gri tonunda `>=128` ile 0/255 PNG yapılır. Özgün
 görüntülere boş maske atanır. Sahte eşi ile özgün görüntü arasındaki mutlak RGB
 farkının maske içinde dışarıdan daha kuvvetli olması gerekir. Ters veya
@@ -765,23 +783,31 @@ içinde `error_count=0`, `rows=200`, `empty_authentic_mask_count=100`,
 `mixed_tampered_mask_count=100` beklenir.
 `results/00_metadata/datasets/coverage_hifi_test_build.json` maskelerin değerlerini
 ve alan oranlarını kaydeder.
-Aynı dizindeki `coverage_hifi_test_build_previews/` altında 12 çiftin özgün ve
-işlenmiş görüntüsünü, seçilen GT'yi, bindirmeyi ve RGB farkını kontrol edin.
-Bu kontrolü uzun çalıştırmadan önce yapın.
+JSON'da `images_resolution_checked=200`, `raw_masks_resolution_checked=300`,
+`effective_masks_resolution_checked=300` ve `mask_override_count=27` beklenir.
+Aynı dizindeki `coverage_hifi_test_build_corrected_previews/` altında dokuz
+düzeltilen çiftin özgün ve sahte görüntüsünü, `forged` GT bindirmesini ve RGB farkını
+kontrol edin. `coverage_hifi_test_build_previews/` genel 12 örneği içerir.
+Başarılı hazırlama ve audit sonrası terminaldeki `Corrected build SHA256` satırını
+saklayın. Polarite kontrolü belirsiz bir çift bulursa hazırlama durur ve görseli
+`coverage_hifi_test_build_rejected_previews/` altında bırakır.
 
 ### 13.2 Tam test ve devam ettirme
 
 ```bash
 cd ~/Desktop/ClassActivationMap
 source .venv/bin/activate
-bash scripts/run_coverage_baseline.sh
+export COVERAGE_MASK_FIX_ROOT="$HOME/edgecam_data/downloads/coverage_mask_fixes/extracted"
+read -r -p "Görselleri incelenen Corrected build SHA256: " COVERAGE_REVIEWED_SHA
+bash scripts/run_coverage_baseline.sh --reviewed-build-sha256 "$COVERAGE_REVIEWED_SHA"
 ```
 
 Betik mevcut `.venv/bin/python`, `$HOME/edgecam_tools/mcg/pre-trained` ve
 `$HOME/edgecam_tools/MATLAB/bin/matlab` kullanır. Gerekirse `PYTHON_BIN`,
 `MCG_ROOT`, `MATLAB_BIN` ile yol alınır. Her çalıştırmanın terminal çıktısı
 ve audit raporu ayrı `results/00_metadata/coverage_hifi_test_logs/run.*/`
-dizinine kaydedilir. Başarılı audite kadar GPU/MATLAB çalışmaz.
+dizinine kaydedilir. Override etkin olduğunda audit ve incelenen raporun SHA256
+eşleşmesi tamamlandıktan sonra MCG başlar. Onaysız komut hazırlama ve auditte durur.
 
 | Aşama | Yaklaşık süre | Kontrol |
 |---|---:|---|
