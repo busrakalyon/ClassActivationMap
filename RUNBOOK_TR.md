@@ -201,8 +201,8 @@ python -m unittest tests.test_arcface.ArcFaceTests -v
 python -m unittest tests.test_edgecam_diagnostics -v
 ```
 
-Beklenen toplam test sayısı güncel commit için 67'dir. Windows'taki PyTorch'suz geliştirme
-ortamında 58 test geçer ve 9 PyTorch/CUDA testi atlanır; Ubuntu GPU ortamında atlama olmamalıdır.
+Beklenen toplam test sayısı 69'dur. Windows'taki PyTorch'suz geliştirme
+ortamında 60 test geçer ve 9 PyTorch/CUDA testi atlanır. Ubuntu GPU ortamında atlama olmamalıdır.
 
 İlk çalışma için, sabit seed ile seçilen ve iki sınıfı da içeren 8 görüntülük küçük alt küme:
 
@@ -723,184 +723,98 @@ Source-disjoint ikincil test çalıştırılacaksa yalnız `TEST_MANIFEST` ve `T
 önerilen manifestin gerçek yoluna göre değiştirilir; original ve temiz test çıktıları aynı dizine
 yazılmaz. CASIAv1 üzerinde eşik veya başka hiperparametre seçilmez.
 
-## 13. Columbia HiFi fake-only EdgeCAM testi
+## 13. COVERAGE HiFi-IFDL EdgeCAM testi
 
-Bu arşivde yalnız `vallist.txt` ile listelenen 180 sahte/splicing görüntü ve maskeleri vardır;
-gerçek Columbia görüntüleri yoktur. Bu nedenle bu çalışma P-F1 ve IoU üretebilir, fakat
-specificity, I-F1, image AUC ve C-F1 hesaplanamaz. Sonuç adı ve rapor tablosu
-`Columbia HiFi fake-only (180)` olmalıdır; makaledeki gerçek+sahte image-level Columbia
-protokolüymüş gibi sunulmamalıdır.
+Varsayılan veri kökü `$HOME/edgecam_data/datasets/HiFi_IFDL/data/Coverage`. Betik
+`image/` içindeki 200 TIFF'i ve `fake.txt` listesini karşılaştırır. Her listedeki
+`<id>t` görüntüsünün özgün `<id>` eşi ve üç ayrı maske dosyası diskte doğrulanır.
+Dosyaların görünen adları korunur ve eksik ya da birden çok eşleşme hata sayılır.
 
-Aşağıdaki kök, doğrulanmış HiFi-IFDL Columbia dizinidir:
+Wen vd. (ICIP 2016) Bölüm 1–2 ve Şekil 1, kopyalanan kaynak ile üzerine yapıştırılan
+değişmiş hedefi ayırır. HiFi-IFDL'in `ValCoverage` yükleyicisi bu hedef için
+`<id>forged.tif` seçer. Bu akış aynı maskeyi kullanır. Diğer iki maske envanterde
+raporlanır ve değerlendirmeye katılmaz. EdgeCAM §4.1 ilgili veri setini ve metrik
+protokolünü verir. Yazarların kullandığı kesin maske dosya adları ile HiFi
+paketinin resmî dosyalarla bayt eşdeğerliği doğrulanmış değildir.
+
+- [COVERAGE makalesi ve Şekil 1](https://stefan.winklerbros.net/Publications/icip2016b.pdf)
+- [HiFi-IFDL ValCoverage](https://github.com/CHELSEA234/HiFi_IFDL/blob/main/utils/load_edata.py#L122-L143)
+- [Zhou vd., EdgeCAM (2024)](https://doi.org/10.1016/j.eswa.2024.123501)
+
+### 13.1 Hazırlama ve audit
+
+```bash
+cd ~/Desktop/ClassActivationMap
+git pull --ff-only
+source .venv/bin/activate
+python -m unittest discover -s tests -v
+bash scripts/run_coverage_baseline.sh --prepare-only
+```
+
+Çıktılar `manifests/coverage_hifi_test.csv` ve
+`$HOME/edgecam_data/derived_masks/coverage_hifi_png/` altında oluşur. İsteğe bağlı
+`COVERAGE_ROOT` ve `COVERAGE_MASK_ROOT` ortam değişkenleri bu iki kökü ayarlar.
+Hazırlayıcı `scripts/prepare_coverage_hifi.py` beş CLI seçeneğiyle tek başına da çalışır.
+Maskeler doğal boyutta PIL gri tonunda `>=128` ile 0/255 PNG yapılır. Özgün
+görüntülere boş maske atanır. Sahte eşi ile özgün görüntü arasındaki mutlak RGB
+farkının maske içinde dışarıdan daha kuvvetli olması gerekir. Ters veya
+belirsiz örnekte işlem durur. Maske otomatik ters çevrilmez.
+
+Yaklaşık 1–3 dakika. `results/00_metadata/coverage_hifi_test_logs/run.*/audit.json`
+içinde `error_count=0`, `rows=200`, `empty_authentic_mask_count=100`,
+`mixed_tampered_mask_count=100` beklenir.
+`results/00_metadata/datasets/coverage_hifi_test_build.json` maskelerin değerlerini
+ve alan oranlarını kaydeder.
+Aynı dizindeki `coverage_hifi_test_build_previews/` altında 12 çiftin özgün ve
+işlenmiş görüntüsünü, seçilen GT'yi, bindirmeyi ve RGB farkını kontrol edin.
+Bu kontrolü uzun çalıştırmadan önce yapın.
+
+### 13.2 Tam test ve devam ettirme
 
 ```bash
 cd ~/Desktop/ClassActivationMap
 source .venv/bin/activate
-
-COLUMBIA_ROOT="${COLUMBIA_ROOT:-$HOME/edgecam_data/datasets/HiFi_IFDL/data/columbia}"
-COLUMBIA_MASK_ROOT="$HOME/edgecam_data/derived_masks/columbia_hifi_fake_png"
-COLUMBIA_META=results/00_metadata/datasets
-MCG_ROOT=~/edgecam_tools/mcg/pre-trained
-MATLAB_BIN=~/edgecam_tools/MATLAB/bin/matlab
-SOP_ROOT=results/06_shared_sop/mcg_reconstructed
-
-test -f "$COLUMBIA_ROOT/vallist.txt"
-test -d "$COLUMBIA_ROOT/4cam_splc"
-test -d "$COLUMBIA_ROOT/mask"
+bash scripts/run_coverage_baseline.sh
 ```
 
-### 13.1 Manifest ve kayıpsız binary PNG maskeler
+Betik mevcut `.venv/bin/python`, `$HOME/edgecam_tools/mcg/pre-trained` ve
+`$HOME/edgecam_tools/MATLAB/bin/matlab` kullanır. Gerekirse `PYTHON_BIN`,
+`MCG_ROOT`, `MATLAB_BIN` ile yol alınır. Her çalıştırmanın terminal çıktısı
+ve audit raporu ayrı `results/00_metadata/coverage_hifi_test_logs/run.*/`
+dizinine kaydedilir. Başarılı audite kadar GPU/MATLAB çalışmaz.
 
-`vallist.txt` içindeki eski Windows/POSIX mutlak yolların yalnız son dosya adı kullanılır.
-Liste dışında kalan `Thumbs.db` veya başka dosyalar taranmaz. Kaynak JPG maske önce `L` gri
-tona çevrilir; `>=128` pikseller 255, diğerleri 0 olur. Görüntü yeniden boyutlandırılmaz.
+| Aşama | Yaklaşık süre | Kontrol |
+|---|---:|---|
+| MCG accurate + doğrulama | 1–3 saat + birkaç dakika | `MCG_COMPLETED` satırları ve ardından `status=verified, samples=200`. İlk chunk uzun süre hiç çıktı üretmezse MATLAB loguna bakın. |
+| Streaming CAM | 1–4 saat | `results/02_edgecam/coverage_hifi_test/.streaming_state/progress.json` ilerler. `completed.json` içinde 200 örnek ve 100 epoch beklenir. |
+| SOP + metrik + görseller | 3–20 dakika | SOP'da `completed.json`, değerlendirmede `metrics.json`, görsellerde `visualization_manifest.json` beklenir. |
 
-```bash
-COLUMBIA_REVISION="vallist_sha256_$(sha256sum "$COLUMBIA_ROOT/vallist.txt" | awk '{print $1}')"
+Süreler daha önceki akışa dayalı tahminlerdir. MCG top-50 cache'i
+`results/06_shared_sop/mcg_reconstructed/coverage_hifi_test/` altında
+daha sonraki yöntemlere de girdi olabilir. `results/02_edgecam/` altında
+`coverage_hifi_test/`, `coverage_hifi_test_sop/`,
+`coverage_hifi_test_sop_evaluation/` ve `coverage_hifi_test_sop_visualizations/`
+oluşur. Son satır metrik JSON'unun tam yolunu bildirir.
 
-python scripts/prepare_columbia_hifi.py \
-  --dataset-root "$COLUMBIA_ROOT" \
-  --vallist "$COLUMBIA_ROOT/vallist.txt" \
-  --image-dir 4cam_splc \
-  --source-mask-dir mask \
-  --output-mask-root "$COLUMBIA_MASK_ROOT" \
-  --output-manifest manifests/columbia_hifi_fake.csv \
-  --metadata-output "$COLUMBIA_META/columbia_hifi_fake_build.json" \
-  --expected-count 180 \
-  --source-revision "$COLUMBIA_REVISION"
+Kesintiden sonra aynı komutu çalıştırın. MCG mevcut doğrulanmış cache'i kullanır,
+streaming run contract eşleşirse devam eder ve SOP tamamlanan maske/JSON çiftlerini
+yeniden kullanır. Çok dar bir kesinti aralığında tek SOP dosyası yazılmışsa mevcut
+SOP koruması hata verir. Log'da belirtilen kısmi dosyayı ayrı bir arşiv yoluna
+aldıktan sonra komutu yeniden çalıştırın. `selection_index.csv` ve `completed.json`
+çiftinden yalnız biri kalırsa aynı işlem kısmi tamamlanma dosyasına uygulanır.
+Değerlendirme ve görselleştirme geçici dizinde tamamlanıp yayımlanır. Başarısız
+geçici dizinler ve önceki çıktı dizinleri yerinde kalır.
 
-python scripts/audit_manifest.py \
-  --manifest manifests/columbia_hifi_fake.csv \
-  --image-root "$COLUMBIA_ROOT" \
-  --mask-root "$COLUMBIA_MASK_ROOT" \
-  --verify-hashes \
-  --require-binary-masks \
-  --require-mixed-masks \
-  --expected-rows 180 \
-  --expected-split test \
-  --expected-label 1 \
-  --output "$COLUMBIA_META/columbia_hifi_fake_audit.json"
-```
+### 13.3 Metrik protokolü
 
-- Tahmini süre: 30 saniye–2 dakika.
-- Normal ilerleme: komut sonunda `rows=180`, `created_masks + reused_verified_masks=180`.
-- Başarı: audit raporunda `error_count=0`, `mask_count=180`, `binary_mask_count=180`,
-  `mixed_mask_count=180`, split `test:180`, label `1:180`.
-- Kontrol: 5 dakikayı aşarsa veri kökü, ağ diski veya bozuk TIFF/JPG dosyası incelenmelidir.
+Streaming `--threshold 0.05` yalnız `fused >= threshold` ile yazılan
+`__pre_sop.npy` piksel maskesini etkiler. Değer önceki CASIAv2 validation seçimine
+dayanır. Epoch kapısının `classification_gate=0.5` ayarı ayrı tutulur. SOP
+Denklem 7–8'de sürekli fused CAM'i kullanır. Görüntü tahminleri ve AUC skorları
+100. checkpoint'tendir. Değerlendirme I-F1 ve AUC için 200 görüntünün tamamını,
+makro P-F1 ve IoU için 100 sahte görüntüyü kullanır. C-F1, I-F1 ile P-F1'in
+harmonik ortalamasıdır. COVERAGE üzerinde eşik aranmaz.
 
-### 13.2 MCG-reconstructed ortak proposal cache
-
-Bu blok manifest hazırlama/audit başarılı olmadan çalıştırılmaz:
-
-```bash
-python scripts/generate_mcg_proposals.py \
-  --manifest manifests/columbia_hifi_fake.csv \
-  --image-root "$COLUMBIA_ROOT" \
-  --split test \
-  --output-dir "$SOP_ROOT/columbia_hifi_fake" \
-  --metadata-dir "$SOP_ROOT/metadata/columbia_hifi_fake" \
-  --mcg-root "$MCG_ROOT" \
-  --matlab-bin "$MATLAB_BIN" \
-  --mode accurate --top-k 50 --chunk-size 10
-
-python scripts/generate_mcg_proposals.py \
-  --manifest manifests/columbia_hifi_fake.csv \
-  --image-root "$COLUMBIA_ROOT" \
-  --split test \
-  --output-dir "$SOP_ROOT/columbia_hifi_fake" \
-  --metadata-dir "$SOP_ROOT/metadata/columbia_hifi_fake" \
-  --mcg-root "$MCG_ROOT" \
-  --matlab-bin "$MATLAB_BIN" \
-  --mode accurate --top-k 50 --verify-only
-
-NPZ_COUNT=$(find "$SOP_ROOT/columbia_hifi_fake" -maxdepth 1 -type f -name '*.npz' | wc -l)
-echo "MCG NPZ count: $NPZ_COUNT"
-test "$NPZ_COUNT" -eq 180
-```
-
-- Tahmini süre: yaklaşık 1–3 saat; gerçek süre görüntü çözünürlüğüne ve MATLAB başlangıç
-  maliyetine bağlıdır.
-- Normal ilerleme: terminalde `MCG_COMPLETED <sample_id> <proposal_count>`; NPZ sayısı her
-  10 görüntülük parça tamamlanınca artar.
-- Ayrı terminalden izleme:
-
-```bash
-watch -n 60 "find '$SOP_ROOT/columbia_hifi_fake' -maxdepth 1 -name '*.npz' | wc -l"
-```
-
-- Başarı: ikinci komut `status=verified, samples=180` yazmalıdır.
-- Kontrol: `MCG_FAILED` görülürse hemen ilgili metadata hata logu incelenir. Terminal 20
-  dakikadan uzun süre sessizse MATLAB işlemi ve disk alanı kontrol edilir; süreç doğrudan
-  silinmez. Aynı üretim komutu güvenli resume için yeniden kullanılabilir.
-
-### 13.3 100-epoch streaming EdgeCAM
-
-CASIAv2 validation'da seçilmiş eşik yalnız pre-SOP yardımcı maskeye aktarılır; SOP scoring ham
-sürekli fused CAM'i kullanır ve Columbia üzerinde eşik seçilmez.
-
-```bash
-VALIDATION_THRESHOLD=0.05  # Daha önce yalnız CASIAv2 validation'da seçilen değer
-
-python scripts/stream_edgecam_fusion.py \
-  --config configs/experiment1_edgecam.toml \
-  --manifest manifests/columbia_hifi_fake.csv \
-  --image-root "$COLUMBIA_ROOT" \
-  --checkpoint-dir results/01_shared_training/checkpoints \
-  --output-dir results/02_edgecam/columbia_hifi_fake \
-  --metadata-output results/00_metadata/edgecam_columbia_hifi_fake.json \
-  --split test --device cuda --batch-size 1 --threshold "$VALIDATION_THRESHOLD"
-```
-
-- Tahmini süre: yaklaşık 1–4 saat; 18.000 batch-1 CAM hesabı yapılır.
-- Normal ilerleme: `.streaming_state/progress.json` içindeki checkpoint ve örnek sayıları artar;
-  GPU kullanımı görülür.
-- İzleme:
-
-```bash
-watch -n 60 cat results/02_edgecam/columbia_hifi_fake/.streaming_state/progress.json
-```
-
-- Başarı: `completed.json` içinde `samples=180`, `total_epochs=100`, son checkpoint
-  `epoch_100.pt` olmalıdır.
-- Kontrol: progress 15 dakikadan uzun süre değişmez ve GPU boşsa terminal hatası, disk alanı ve
-  süreç durumu incelenir. Resume gerekirse aynı komuta yalnız `--resume` eklenir.
-
-### 13.4 SOP scoring, piksel değerlendirme ve görseller
-
-```bash
-python scripts/apply_sop.py \
-  --manifest manifests/columbia_hifi_fake.csv \
-  --fused-cam-dir results/02_edgecam/columbia_hifi_fake \
-  --proposal-dir "$SOP_ROOT/columbia_hifi_fake" \
-  --proposal-metadata-dir "$SOP_ROOT/metadata/columbia_hifi_fake" \
-  --proposal-format mcg_hwk \
-  --output-dir results/02_edgecam/columbia_hifi_fake_sop \
-  --split test --expected-count 50 --kernel-size 3 --iterations 1
-
-python scripts/evaluate.py \
-  --manifest manifests/columbia_hifi_fake.csv \
-  --mask-root "$COLUMBIA_MASK_ROOT" \
-  --prediction-dir results/02_edgecam/columbia_hifi_fake_sop \
-  --output-dir results/02_edgecam/columbia_hifi_fake_sop_evaluation \
-  --split test --prediction-suffix __post_sop.npy --pixel-scope fake \
-  --skip-image-metrics
-
-python scripts/visualize_sop_results.py \
-  --manifest manifests/columbia_hifi_fake.csv \
-  --image-root "$COLUMBIA_ROOT" \
-  --mask-root "$COLUMBIA_MASK_ROOT" \
-  --fused-cam-dir results/02_edgecam/columbia_hifi_fake \
-  --prediction-dir results/02_edgecam/columbia_hifi_fake_sop \
-  --output-dir results/02_edgecam/columbia_hifi_fake_sop_visualizations \
-  --split test --sample-count 20
-```
-
-- SOP tahmini süre: yaklaşık 3–20 dakika. Normal ilerleme çıktı dosyası sayısının artmasıdır.
-- SOP başarı: `columbia_hifi_fake_sop/completed.json` içinde `samples=180`.
-- Değerlendirme/görselleştirme: genellikle 1–3 dakika.
-- Başarı: `metrics.json` içinde `pixel_f1` ve `iou` sayısal; `image_f1`, `image_auc` ve
-  `c_f1` bilinçli olarak `null` olmalıdır.
-- Kontrol: SOP 30 dakikayı aşarsa maske çözünürlükleri ve bellek kullanımı incelenmelidir.
-
-Bu akış yalnız yeni Columbia dizinlerine yazar; CASIA sonuçlarını, 100 checkpoint'i, eğitim
-config'ini veya mevcut EdgeCAM matematiğini değiştirmez.
+EdgeCAM'in yayımlanmış referansı (Tablo 3–4) AUC 0.729, I-F1 0.343, P-F1 0.262
+ve C-F1 0.297. Bu akışın ürettiği değerler HiFi-IFDL dağıtımı ve yeniden
+oluşturulan MCG-SOP ile yapılan test olarak raporlanır.

@@ -22,6 +22,10 @@ def main() -> None:
     parser.add_argument("--expected-rows", type=int)
     parser.add_argument("--expected-split")
     parser.add_argument("--expected-label", type=int, choices=(0, 1))
+    parser.add_argument("--expected-label-counts", type=int, nargs=2,
+                        metavar=("AUTHENTIC", "TAMPERED"))
+    parser.add_argument("--require-label-masks", action="store_true",
+                        help="Require decoded native-size images, unique paths, and empty real/mixed fake binary masks")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     rows = read_manifest(args.manifest)
@@ -35,18 +39,51 @@ def main() -> None:
     foreground_fractions: list[float] = []
     binary_mask_count = 0
     mixed_mask_count = 0
+    empty_authentic_mask_count = 0
+    mixed_tampered_mask_count = 0
+    seen_images: set[Path] = set()
+    seen_masks: set[Path] = set()
+
+    def error(sample_id: str, message: str) -> None:
+        issues.append({"level": "error", "sample_id": sample_id, "message": message})
+
     for row in rows:
+        if args.require_label_masks:
+            image_path = (args.image_root / row.image_relpath).resolve()
+            if image_path in seen_images:
+                error(row.sample_id, "duplicate image path")
+            seen_images.add(image_path)
+            try:
+                with Image.open(image_path) as image:
+                    image.load()
+                    if image.size != (row.width, row.height):
+                        error(row.sample_id, "decoded image/manifest size mismatch")
+            except (OSError, ValueError) as exc:
+                error(row.sample_id, f"cannot decode image: {exc}")
         if not row.mask_relpath:
+            if args.require_label_masks:
+                error(row.sample_id, "missing explicit mask")
             continue
-        with Image.open(args.mask_root / row.mask_relpath) as source:
-            mask = np.asarray(source.convert("L"))
-        pixel_values.update(int(value) for value in np.unique(mask))
+        mask_path = (args.mask_root / row.mask_relpath).resolve()
+        if args.require_label_masks and mask_path in seen_masks:
+            error(row.sample_id, "duplicate mask path")
+        seen_masks.add(mask_path)
+        try:
+            with Image.open(mask_path) as source:
+                mask = np.asarray(source.convert("L"))
+        except (OSError, ValueError) as exc:
+            error(row.sample_id, f"cannot decode mask: {exc}")
+            continue
         foreground_fractions.append(float(np.mean(mask > 0)))
         unique_values = set(int(value) for value in np.unique(mask))
+        pixel_values.update(unique_values)
         is_binary = unique_values.issubset({0, 255})
         is_mixed = 0 in unique_values and 255 in unique_values
+        is_empty = unique_values == {0}
         binary_mask_count += int(is_binary)
         mixed_mask_count += int(is_mixed)
+        empty_authentic_mask_count += int(row.label == 0 and is_empty)
+        mixed_tampered_mask_count += int(row.label == 1 and is_mixed and is_binary)
         if mask.shape != (row.height, row.width):
             issues.append(
                 {
@@ -55,7 +92,7 @@ def main() -> None:
                     "message": "mask/image size mismatch",
                 }
             )
-        if args.require_binary_masks and not is_binary:
+        if (args.require_binary_masks or args.require_label_masks) and not is_binary:
             issues.append(
                 {
                     "level": "error",
@@ -63,7 +100,13 @@ def main() -> None:
                     "message": f"mask is not binary 0/255: {sorted(unique_values)}",
                 }
             )
-        if not np.any(mask > 0) or np.all(mask > 0):
+        if args.require_label_masks and row.label == 0 and not is_empty:
+            error(row.sample_id, "authentic mask must be empty")
+        if args.require_label_masks and row.label == 1 and not is_mixed:
+            error(row.sample_id, "tampered mask must contain background and foreground")
+        if (not args.require_label_masks or args.require_mixed_masks) and (
+            not np.any(mask > 0) or np.all(mask > 0)
+        ):
             issues.append(
                 {
                     "level": "error" if args.require_mixed_masks else "warning",
@@ -95,6 +138,12 @@ def main() -> None:
                 "message": f"not every row has label={args.expected_label}",
             }
         )
+    labels = collections.Counter(row.label for row in rows)
+    if args.expected_label_counts is not None and [
+        labels[0], labels[1]
+    ] != args.expected_label_counts:
+        error("__manifest__", f"expected label counts {args.expected_label_counts}, "
+                              f"found {[labels[0], labels[1]]}")
     serialized = [issue.__dict__ if hasattr(issue, "__dict__") else issue for issue in issues]
     error_count = sum(issue["level"] == "error" for issue in serialized)
     report = {
@@ -105,10 +154,11 @@ def main() -> None:
         "mask_count": len(foreground_fractions),
         "binary_mask_count": binary_mask_count,
         "mixed_mask_count": mixed_mask_count,
+        "empty_authentic_mask_count": empty_authentic_mask_count,
+        "mixed_tampered_mask_count": mixed_tampered_mask_count,
         "mask_foreground_fraction_min": min(foreground_fractions, default=None),
         "mask_foreground_fraction_max": max(foreground_fractions, default=None),
         "error_count": error_count,
-        "issues": serialized,
         "issues": serialized,
     }
     if args.output is not None:
@@ -119,8 +169,6 @@ def main() -> None:
     print(json.dumps(report, indent=2))
     if error_count:
         raise RuntimeError(f"Manifest audit found {error_count} errors")
-    if any(item["level"] == "error" for item in serialized):
-        raise SystemExit(2)
 
 
 if __name__ == "__main__":
