@@ -1,0 +1,36 @@
+# Resolve relative to this file. The model, input preprocessing and 100 epochs are shared.
+baseline_config = "experiment1_edgecam.toml"
+
+[finer_cam]
+method = "cvpr2025_gradcam_single_reference"
+gamma = 0.6
+target_class = 1
+reference_class = 0
+target_layer = "backbone.features.2"
+normalization = "edgecam_per_sample_minmax"
+
+[runtime]
+device = "cuda"
+batch_size = 1
+dtype = "float32"
+model_eval = true
+amp = false
+tf32 = false
+deterministic = true
+cublas_workspace_config = ":4096:8"
+
+[datasets.casia_v2_val]
+split = "val"
+expected_samples = 901
+require_sop_baseline = false
+
+[datasets.coverage_hifi_test]
+split = "test"
+expected_samples = 200
+require_sop_baseline = true
+
+[sop]
+mode = "accurate"
+top_k = 50
+kernel_size = 3
+iterations = 1

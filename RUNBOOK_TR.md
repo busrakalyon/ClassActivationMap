@@ -201,8 +201,8 @@ python -m unittest tests.test_arcface.ArcFaceTests -v
 python -m unittest tests.test_edgecam_diagnostics -v
 ```
 
-Beklenen toplam test sayısı 78'dir. Windows'taki PyTorch'suz geliştirme
-ortamında 69 test geçer ve 9 PyTorch/CUDA testi atlanır. Ubuntu GPU ortamında atlama olmamalıdır.
+Deney 1 kapsamı 78 testtir. Windows'ta PyTorch olmadan 69 test geçer ve
+9 PyTorch/CUDA testi atlanır. Deney 2 testleri Bölüm 14'te açıklanır.
 
 İlk çalışma için, sabit seed ile seçilen ve iki sınıfı da içeren 8 görüntülük küçük alt küme:
 
@@ -861,3 +861,96 @@ harmonik ortalamasıdır. COVERAGE üzerinde eşik aranmaz.
 EdgeCAM'in yayımlanmış referansı (Tablo 3–4) AUC 0.729, I-F1 0.343, P-F1 0.262
 ve C-F1 0.297. Bu akışın ürettiği değerler HiFi-IFDL dağıtımı ve yeniden
 oluşturulan MCG-SOP ile yapılan test olarak raporlanır.
+
+## 14. Deney 2 — Image forgery için Finer-CAM
+
+Sınıflandırıcının etiketsiz ArcFace çıktıları için `J = y_fake − 0.6 × y_real`,
+kanal ağırlığı için `α_k = mean_HW(∂J/∂A_k)`, harita için
+`M = ReLU(Σ_k α_k A_k)` kullanılır. Zhang vd. Bölüm 3.1–3.2, Denklem 1, 2 ve 5–7
+bu hesaplamayı tanımlar. Denklem 8 bu koşuda tek referansla uygulanır.
+`γ=0` standart Grad-CAM'e indirgenir. Makalenin Bölüm 4.1'de kullandığı varsayılan
+`γ=0.6` bu deneyde sabittir. Fake=1 hedef, real=0 tek referanstır.
+[CVPR 2025 makalesi](https://openaccess.thecvf.com/content/CVPR2025/papers/Zhang_Finer-CAM_Spotting_the_Difference_Reveals_Finer_Details_for_Visual_Explanation_CVPR_2025_paper.pdf)
+
+Makaledeki fine-grained deneyler CLIP görsel omurgasını ve üç benzer referansı
+kullanır. Bu uyarlama ikili sınıflarla, mevcut EfficientNet-B0 + ArcFace
+checkpoint'leriyle ve `backbone.features.2` katmanıyla çalışır. Epoch max-fusion
+ve MCG-reconstructed SOP, EdgeCAM karşılaştırma protokolünden gelir.
+Resmî deponun güncel `FinerWeightedTarget` uygulaması softmax ağırlıklı
+referanslar ve `alpha` parametresi sunar. Deney 2'nin tek referanslı hedefi
+doğrudan makaledeki logit formülünü uygular.
+[Finer-CAM resmî kodu](https://github.com/Imageomics/Finer-CAM)
+
+### Protokol ve denetimler
+
+- `configs/experiment2_finer_cam.toml` model, girdi dönüşümleri, epoch sayısı
+  ve sınıf sırası için mevcut baseline config'ine başvurur. Etiketsiz çıkarım
+  `forward_logits` ile yapılır. CUDA profili batch 1, eval, FP32, AMP/TF32 kapalı,
+  deterministik algoritmalar ve `CUBLAS_WORKSPACE_CONFIG=:4096:8` gerektirir.
+- Her epoch için mevcut EdgeCAM koşulu `softmax(logits)[1] >= 0.5` uygulanır.
+  Fused harita geçerli epoch'ların piksel maksimumudur. Geçerli epoch yoksa
+  sıfır harita elde edilir. `--threshold` EdgeCAM akışında yalnız
+  `__pre_sop.npy` üretir. Finer-CAM aynı veri setinin tamamlanmış EdgeCAM
+  metadata'sından bu piksel eşiğini okur. SOP sürekli fused CAM'i kullanır.
+- Sıra ReLU → görüntü başına min–max → model boyutuna bilinear → gated max →
+  özgün boyuta bilinear. Sıfır veya sabit CAM sıfır normalize edilir.
+  NaN/Inf bulunan girdi veya harita işlemi durdurur.
+- `classification_parity.json` son checkpoint'in sınıf kararlarını, AUC ve
+  I-F1 değerlerini ve örnek başına geçerli epoch sayılarını karşılaştırır.
+  Fake olasılığı toleransı mutlak `1e-5` değerindedir. Diğer karşılaştırmalar
+  tam eşitlik ister. Baseline epoch bazlı bayrakları saklamadığı için sayı
+  eşitliği tek tek epoch kararlarının eşitliğini kanıtlamaz. Determinizm
+  ayarları baseline'dan farklıysa ve parite bozulursa SOP aşamasına geçilmez.
+- Ön kontrol manifesti, 100 checkpoint'in sırasını ve SHA256 değerlerini,
+  EdgeCAM referans metadata'sını ve MCG cache çiftlerini doğrular. MCG
+  `accurate` / top-50 doğrulaması salt okunur yapılır. COVERAGE için tamamlanmış
+  EdgeCAM SOP ve metrik JSON'u da aranır. SOP 3×3 ve 1 iterasyonla uygulanır.
+
+### Ubuntu çalışma sırası
+
+COVERAGE EdgeCAM çalışması bittikten sonra mevcut sanal ortamı kullanın.
+
+```bash
+cd ~/Desktop/ClassActivationMap
+git pull --ff-only
+source .venv/bin/activate
+python -m unittest discover -s tests -v
+
+bash scripts/run_finer_cam_experiment.sh --dataset casia_v2_val --verify-only
+bash scripts/run_finer_cam_experiment.sh --dataset casia_v2_val
+```
+
+CASIAv2 validation denemesi bittikten sonra COVERAGE'a geçin.
+
+```bash
+bash scripts/run_finer_cam_experiment.sh --dataset coverage_hifi_test --verify-only
+bash scripts/run_finer_cam_experiment.sh --dataset coverage_hifi_test
+```
+
+`--prepare-only`, salt okunur `--verify-only` ile aynı işlemdir. Başarılı
+ön kontrol `"status": "verified"` yazar. Kesinti sonrası aynı commit ve
+girdilerle `--resume` kullanın.
+
+```bash
+bash scripts/run_finer_cam_experiment.sh --dataset casia_v2_val --resume
+# COVERAGE çalıştırması kesildiyse
+bash scripts/run_finer_cam_experiment.sh --dataset coverage_hifi_test --resume
+```
+
+Çıktılar `results/03_finer_cam/` altında veri seti adı, `_sop`,
+`_sop_evaluation` ve `_sop_visualizations` biçimindedir. Son satırlar metrik
+JSON'unu gösterir. AUC ve I-F1 tüm etiketli görüntülerde, P-F1 ve IoU yalnız
+sahte örneklerde görüntü başına makro ortalamayla hesaplanır. Terminal kaydı
+`results/03_finer_cam/logs/<veri_seti>/run.*/run.log` ve epoch ilerlemesi
+`<veri_seti>/.streaming_state/progress.json` içindedir. Akış durumu örnek
+başına tek sıkıştırılmış NPZ tutar. Ortak checkpoint'ler ve proposal cache'i
+`results/01_shared_training/` ve `results/06_shared_sop/` altında okunur.
+SOP tek bir maske/JSON dosyasında kesilmişse Bölüm 13'teki kısmi dosya arşivleme
+adımları yalnız ilgili Finer-CAM SOP dizinine uygulanır.
+
+Resmî Finer-CAM kodu yerelde ayrıca varsa sentetik author parite testi
+`FINER_CAM_UPSTREAM_PARITY=1` ve kaynak deponun `PYTHONPATH`'te olmasıyla
+etkinleşir. Bu test güncel kodun `GradCAM` backend'ini açıkça `[real]`
+referansı ve `alpha=0.6` ile çağırır. Toplam 92 test bulunur. Windows CPU
+ortamında resmî kaynaklı parite dahil 90'ı geçti, CUDA gerektiren ikisi atlandı.
+Varsayılan çağrıda isteğe bağlı upstream parite testi de atlanır.
