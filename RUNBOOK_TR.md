@@ -1117,3 +1117,204 @@ Tanımlayıcı standart CAM tamamlanma sözleşmesini ve kardeş `_sop` /
 `_sop_evaluation` dizinlerini kullanır. SOP’siz standart değerlendirmede
 `sop_expected: false` ve kardeş `_evaluation` kullanılır. Koşu sonunda
 `build_experiment_summary.py --run-dir <CAM-dizini>` çağrısı yeterlidir.
+
+## 17. Özgün benchmark envanteri ve CASIA testleri
+
+### 17.1 Sürümler ve beklenen kapsam
+
+| Benchmark | Gerçek / sahte | Kaynak ve kabul koşulu |
+|---|---:|---|
+| CASIAv1 | 800 / 920 | Mevcut `manifests/casia_v1.csv`, Pham tarafından adları düzeltilen görüntüler ve eşleşen Pham GT. Satır kimliği yayımlanmış MVSS-Net CASIAv1 listesiyle denetlenir. Etiket `literature-comparable / overlap-known`. |
+| CASIAv1plus | 800 / 920 | MVSS-Net’in sabit CASIAv1plus indeksi. 782 Corel görüntüsü, 18 özgün gerçek ve aynı 920 sahte görüntü/GT çifti. İndeksin göreli Corel yolları birebir gerekir. |
+| Columbia color uncompressed | 183 / 180 | Columbia’nın TIFF/BMP `4cam_auth` ve `4cam_splc` dağıtımı ile bağımsız doğrulanmış bölge GT’si gerekir. |
+| IMD2020 real-life | 414 / 2010 | Bunlar Zhou vd. Tablo 1’deki test kapsamıdır. Yazarların real-life sürümü, özgün görüntü eşleme kaydı, maskeler ve 414 authentic seçiminin kimliği gerekir. |
+| NIST16 | 0 / 564 | NC2016 Kickoff provenansı ve MVSS-Net’in yayımladığı 564 manipüle örnek listesi. NIST envanterindeki yaklaşık 1.200 görüntülük Kickoff paketi ile 564 örneklik alt küme ayrı sürümlerdir. |
+
+CASIA maskeleri özgün boyutta ve iki değerli foreground/background olarak
+doğrulanır. Pham/IML-Dataset-Corrections tarafından belgelenen
+`Sp_D_NRN_A_cha0011_sec0011_0542.jpg` dosyası iki yayımlanmış indeksin
+dışındadır. Audit fiziksel dosyanın ve olası maskenin varlığını ayrıca yazar.
+İndekse dahil bir sahte görüntüde geçerli maske yoksa varsayılan audit durur.
+Gerekçe incelendikten sonra yeni audit dizininde `--allow-pixel-exclusions`
+ile o görüntü yalnız görüntü düzeyinde değerlendirilebilir. Kaynak dosyalarda
+ve mevcut manifestlerde değişiklik yapılmaz. GT maskesi uydurulmaz.
+[Pham CASIAv1 ve GT](https://github.com/namtpham/casia1groundtruth)
+· [Belgelenen CASIAv1 istisnası](https://github.com/SunnyHaze/IML-Dataset-Corrections#21-casiav10-dataset)
+
+MVSS-Net makalesi s. 7, dipnot 2, CASIAv2 ile ortak 782 authentic görüntünün
+değiştirildiğini belirtir. Koddaki kontrol bu 782 kaydın kimliğini ve 920
+sahte görüntü/maske çiftinin eşitliğini yayımlanmış indekslerden doğrular.
+Corel görüntüleri için yayımlanmış dosya hash’leri bulunmadığından kaynak
+dağıtımı ayrıca belirlenmeli. [Wang SIMPLIcity koleksiyonu](https://wang.ist.psu.edu/docs/home.shtml)
+MVSS-Net’in kaynak gösterdiği koleksiyondur. Düz numaralı arşivin MVSS-Net
+klasör düzenine eşdeğerliği doğrulanmadan numaralara dayanarak dosya eşlemeyin.
+Denetim yalnızca indeksteki `training_set/<sınıf>/<dosya>` ve
+`test_set/<sınıf>/<dosya>` yollarını okur ve yerel byte hash’lerini kaydeder.
+[MVSS-Net makalesi, s. 7](https://www.lixirong.net/pub/tpami2022-mvssnet.pdf#page=7)
+· [Sabit CASIAv1plus indeksi](https://github.com/dong03/MVSS-Net/blob/cc2aed77a823723015f95e4a6a3e344f3ddb7ccc/data/CASIAv1plus.txt)
+
+**Zhou vd. EdgeCAM CASIAv1 referansı.** Özgün PDF §4.1 ve Tablo 1 (s. 5),
+Tablo 3–4 (s. 7) `Ours` satırı. AUC **0.836**, specificity **0.928**,
+sensitivity **0.713**, I-F1 **0.806**, P-F1 **0.338**, C-F1 **0.476**.
+Image AUC eşikten bağımsızdır. I-F1, sensitivity ve specificity’nin
+harmonik ortalamasıdır. P-F1 piksel precision ve recall’dan türetilir.
+C-F1, I-F1 ve P-F1’in harmonik ortalamasıdır. Tablo 5’teki **0.245 IoU** (s. 8)
+CASIAv1 füzyon ablation satırındadır. Tablo 4 bir genel IoU sütunu içermez.
+Makale görüntü skorları için epoch 100, lokalizasyon için epoch 1–100
+kullanır. Bu projede piksel metrikleri geçerli GT’li sahte görüntüler
+üzerinde görüntü başına makro ortalamadır. Farklı GT kapsamı veya
+MCG-reconstructed SOP kullanımı birebir reprodüksiyon iddiasını sınırlar.
+[Zhou vd., ESWA 249, 123501](https://www.sciencedirect.com/science/article/abs/pii/S095741742400366X)
+
+### 17.2 Ubuntu CASIAv1
+
+Aşağıdaki indirme satırı yalnızca küçük yayımlanmış metin indeksini getirir.
+Kurulu sanal ortamla devam edilir.
+
+```bash
+cd ~/Desktop/ClassActivationMap
+git pull --ff-only
+source .venv/bin/activate
+
+CASIA1_ROOT="$HOME/edgecam_data/datasets/CASIA1_ready"
+CASIA1_GT="$HOME/edgecam_data/datasets/CASIA1_groundtruth/CASIA 1.0 groundtruth"
+CASIA2_ROOT="$HOME/edgecam_data/datasets/CASIA2_corrected/casia"
+CASIA_INDEX_DIR="$HOME/edgecam_data/downloads/mvss_casia_indexes"
+MVSS_INDEX_URL="https://raw.githubusercontent.com/dong03/MVSS-Net/cc2aed77a823723015f95e4a6a3e344f3ddb7ccc/data"
+mkdir -p "$CASIA_INDEX_DIR"
+test -s "$CASIA_INDEX_DIR/CASIAv1.txt" || curl -fL "$MVSS_INDEX_URL/CASIAv1.txt" -o "$CASIA_INDEX_DIR/CASIAv1.txt"
+
+CASIA1_AUDIT="results/00_metadata/benchmark_audit/v1-$(date -u +%Y%m%dT%H%M%SZ)"
+python scripts/audit_benchmarks.py casia \
+  --casia-manifest manifests/casia_v1.csv --image-root "$CASIA1_ROOT" --mask-root "$CASIA1_GT" \
+  --v1-index "$CASIA_INDEX_DIR/CASIAv1.txt" \
+  --casia-v2-manifest manifests/casia_v2.csv --casia-v2-image-root "$CASIA2_ROOT" \
+  --output-dir "$CASIA1_AUDIT"
+cat "$CASIA1_AUDIT/casia_v1_benchmark.json"
+```
+
+Audit, CASIAv2 train ve validation için byte SHA256, decode edilmiş RGB
+eşleşmesi, pHash adayları ve dosya adından çıkan kaynak kimliği
+sayılarını ayrı verir. pHash adayları kesin eşleşme sayılmaz.
+
+```bash
+CASIA1_REPORT="$CASIA1_AUDIT/casia_v1_benchmark.json"
+python scripts/run_casia_benchmark.py --dataset casia_v1_benchmark --audit "$CASIA1_REPORT" --prepare-mcg
+python scripts/run_casia_benchmark.py --dataset casia_v1_benchmark --audit "$CASIA1_REPORT" --verify-only
+python scripts/run_casia_benchmark.py --dataset casia_v1_benchmark --audit "$CASIA1_REPORT"
+```
+
+İlk satır sadece eksik MCG önerilerini üretir. Önceden hazırlanmış ortak
+cache doğrulanmışsa `--verify-only` satırından başlanabilir. `--verify-only`
+yerel dosyaları, tam 100 checkpoint’in sıralı hash’lerini ve MCG cache’ini
+kontrol eder. Doğrulama başarısı `"status": "verified"`. Eksik cache normal
+bir hazırlık engelidir. Kuyruk tamamlanıp yalnız çıkarım kesildiyse üçüncü
+komutu aynı audit dosyasıyla ve sonuna `--resume` ekleyerek tekrar çalıştırın.
+Her yöntem mevcut CAM, SOP, değerlendirme ve görselleştirme kodlarını
+çağırır. Yeni koşular `casia_v1_benchmark` etiketi altında ayrı yazılır.
+
+### 17.3 Ubuntu CASIAv1plus
+
+Önce CASIAv1’in dört koşusu tamamlanmalı. Yayımlanmış Corel yollarını içeren
+kaynak mevcutsa `COREL_ROOT` değerini doğrulanmış `corel-1k` köküne,
+`COREL_SOURCE` değerini bu dosyaları aldığınız adres veya sürüm kimliğine ayarlayın.
+Başka bir Corel paketinden eksik dosyalar otomatik tamamlanmaz.
+
+```bash
+COREL_ROOT="$HOME/edgecam_data/datasets/corel-1k"
+read -r -p 'Corel kaynak adresi veya sürüm kimliği: ' COREL_SOURCE
+test -s "$CASIA_INDEX_DIR/CASIAv1plus.txt" || curl -fL "$MVSS_INDEX_URL/CASIAv1plus.txt" -o "$CASIA_INDEX_DIR/CASIAv1plus.txt"
+CASIA_PLUS_AUDIT="results/00_metadata/benchmark_audit/v1plus-$(date -u +%Y%m%dT%H%M%SZ)"
+python scripts/audit_benchmarks.py casia \
+  --casia-manifest manifests/casia_v1.csv --image-root "$CASIA1_ROOT" --mask-root "$CASIA1_GT" \
+  --v1-index "$CASIA_INDEX_DIR/CASIAv1.txt" --plus-index "$CASIA_INDEX_DIR/CASIAv1plus.txt" \
+  --corel-root "$COREL_ROOT" --corel-source "$COREL_SOURCE" \
+  --casia-v2-manifest manifests/casia_v2.csv \
+  --casia-v2-image-root "$CASIA2_ROOT" --output-dir "$CASIA_PLUS_AUDIT"
+cat "$CASIA_PLUS_AUDIT/casia_v1plus_benchmark.json"
+
+CASIA_PLUS_REPORT="$CASIA_PLUS_AUDIT/casia_v1plus_benchmark.json"
+python scripts/run_casia_benchmark.py --dataset casia_v1plus_benchmark --audit "$CASIA_PLUS_REPORT" --prepare-mcg
+python scripts/run_casia_benchmark.py --dataset casia_v1plus_benchmark --audit "$CASIA_PLUS_REPORT" --verify-only
+python scripts/run_casia_benchmark.py --dataset casia_v1plus_benchmark --audit "$CASIA_PLUS_REPORT"
+```
+
+Önceki koşunun audit dosyasını ve `.streaming_state/` dizinlerini saklayın.
+Aynı 920 fake ve 18 authentic için mevcut MCG önerileri ve SHA256 doğrulanmış
+CAM durumları tekrar kullanılır. CAM reuse görüntü byte hash’i, boyut,
+yöntem kaynak kodu, model ayarları, checkpoint seti ve çalışma profili
+eşliğine bağlıdır. Yalnız 782 yeni Corel satırı 100 epoch çıkarımına girer.
+Map Average iki mevcut CAM’i okur. MCG cache iki veri seti için
+`results/06_shared_sop/mcg_reconstructed/casia_benchmarks/` yolundadır.
+Her CASIAv1plus yönteminde `casia_pixel_parity.json`, GT hash eşliğini,
+örnek düzeyindeki piksel kayıtlarının eşliğini ve P-F1/IoU değerlerinin
+eşliğini kontrol eder. Görüntü düzeyi metrikleri değişebilir.
+
+Dört koşu aynı checkpoint’leri ve CAM hedef katmanını kullanır. Çıkarım
+deterministik FP32, batch 1, AMP/TF32 kapalıdır. Fake epoch gate 0.5,
+Finer-CAM ve Contrastive EdgeCAM gamma 0.6, Map Average 0.5/0.5’tir.
+Önceki CASIA protokolündeki 0.05 yalnız SOP öncesi görüntüleme maskesini
+etkiler. MCG accurate top-50 ve 3×3 tek iterasyonlu SOP, sürekli CAM ile
+çalışır. İndeks seçimi, test ölçümü ve çakışma denetimi model veya eşik seçmez.
+
+### 17.4 İncelenecek üç dış benchmark
+
+- **Columbia.** [Resmî istek formu](https://www.ee.columbia.edu/ln/dvmm/downloads/authsplcuncmp/dlform.html)
+  üzerinden renkli/uncompressed paketi isteyin. Resmî edgemask renkleri
+  kamera bölgelerini ve sınırı kodlar. 180 splice için kullanılan ayrı
+  bölge maskesinin kaynağı, dosya kimliği, hash’i ve boyutu doğrulanmalı.
+  HiFi fake-only alt kümesi ayrı bir envanter kaydıdır.
+- **IMD2020.** [Yazar veri sayfasından](https://staff.utia.cas.cz/novozada/db/)
+  real-life sürümü ve örnek eşleme kaydını temin edin. Sayfaya bu çalışma
+  sırasında erişilemedi. Yazar makalesi §5.2, gerçek sürümleri ve elle
+  üretilmiş maskeleri belgeler. HiFi’deki 2.010 fake ve maskeleri, 414
+  authentic ve örnek kimliklerini tek başına doğrulamaz. `z14/00030_fake.jpg`
+  için yayımlanmış maske düzeltmesi ayrı tutulmalı.
+  [Yazar makalesi](https://ietresearch.onlinelibrary.wiley.com/doi/full/10.1049/bme2.12025)
+  · [IMD2020 düzeltmesi](https://github.com/SunnyHaze/IML-Dataset-Corrections#24-imd2020-dataset)
+- **NIST16.** [OpenMFC](https://mfc.nist.gov/?datasets=openmfc) portalı
+  programın sona erdiğini bildiriyor. NC16 Kickoff erişimini NIST irtibat
+  kanalından ve hesabınızın/lisansınızın izin verdiği yoldan doğrulayın.
+  [NIST IR 8377](https://doi.org/10.6028/NIST.IR.8377) §3.1, §4.3–4.7, ProbeFileID,
+  IsTarget ve ProbeMaskFileName eşlemesini açıklar. Yetkili NC2016 paketini
+  [sabit MVSS-Net NIST16 indeksi](https://github.com/dong03/MVSS-Net/blob/cc2aed77a823723015f95e4a6a3e344f3ddb7ccc/data/NIST16.txt)
+  ile karşılaştırın ve türetilmiş probe/GT kimliğini kaynak referanslara
+  bağlayın. 564 örnek yalnız sahte olduğundan AUC, I-F1 ve C-F1 tanımsızdır.
+  OpenMFC’nin MCC/no-score protokolü EdgeCAM benchmark’ının P-F1
+  protokolünden ayrıdır.
+
+```bash
+EXTERNAL_AUDIT="results/00_metadata/benchmark_audit/external-$(date -u +%Y%m%dT%H%M%SZ)"
+python scripts/audit_benchmarks.py external --dataset columbia_full \
+  --image-root "$HOME/edgecam_data/datasets/Columbia_uncompressed" \
+  --output "$EXTERNAL_AUDIT/columbia_full.json"
+python scripts/audit_benchmarks.py external --dataset imd2020_real_life \
+  --image-root "$HOME/edgecam_data/datasets/IMD2020_real_life" \
+  --output "$EXTERNAL_AUDIT/imd2020_real_life.json"
+python scripts/audit_benchmarks.py external --dataset nist16_nc2016 \
+  --image-root "$HOME/edgecam_data/datasets/NC2016" \
+  --output "$EXTERNAL_AUDIT/nist16_nc2016.json"
+```
+
+Dış audit `source_review_required` ve çıkış kodu 2 ile envanter adımında
+durur. Doğrulanmış dosyalar temin edildiğinde `--mask-root`,
+`--reviewed-manifest` ve `--reviewed-source` ile yerel hash, boyut ve
+GT denetimi eklenebilir. IMD2020 fake/orijinal eşlemesini kontrol etmek
+için yayımlanmış sürümden alınan
+`fake_relpath,original_relpath,mask_relpath` CSV’sini `--reference-pairs`
+ile verin. Açık kaynak eşlemesi doğrulanana kadar bu üçünde çıkarım başlatılmaz.
+
+### 17.5 Otomatik raporlar
+
+```bash
+python scripts/build_experiment_summary.py --all
+cat results/00_metadata/experiment_summary.md
+cat results/00_metadata/experiment_summary.json
+cat results/02_edgecam/casia_v1_benchmark/experiment_summary.md
+cat results/02_edgecam/casia_v1plus_benchmark/experiment_summary.md
+```
+
+İki CASIA test sürümü ana raporda ayrı gruplardır. JSON veri provenansı,
+overlap sayılarını, geçerli piksel örneği sayısını ve cache reuse bilgisini
+taşır. Gerçek benchmark sonuçları yalnızca başarıyla yazılmış
+`metrics.json` ve doğrulanan koşu kayıtlarından okunur.

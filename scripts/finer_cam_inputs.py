@@ -20,13 +20,14 @@ FAKE_SCORE_ATOL = 1e-5
 
 def checked_rows(
     manifest: Path, image_root: Path, mask_root: Path, *, split: str, expected_samples: int,
-    inspect_masks: bool = True,
+    inspect_masks: bool = True, allow_unmasked_fake: bool = False,
 ) -> list[ManifestRow]:
     rows = [row for row in read_manifest(manifest) if row.split == split]
     if len(rows) != expected_samples or {row.label for row in rows} != {0, 1}:
         raise ValueError(f"Expected {expected_samples} samples of both classes in split={split}")
-    issues = (validate_manifest(rows, image_root=image_root, mask_root=mask_root, verify_hashes=True)
-              if inspect_masks else validate_manifest(rows))
+    options = {"allow_unmasked_fake": True} if allow_unmasked_fake else {}
+    issues = (validate_manifest(rows, image_root=image_root, mask_root=mask_root, verify_hashes=True, **options)
+              if inspect_masks else validate_manifest(rows, **options))
     errors = [issue for issue in issues if issue.level == "error"]
     if errors:
         raise ValueError(f"Manifest audit failed: {errors[:5]}")
@@ -103,7 +104,7 @@ def read_predictions(path: Path, rows: list[ManifestRow]) -> list[dict[str, Any]
 
 def read_baseline(
     root: Path, rows: list[ManifestRow], expected: dict[str, Any], *, require_sop: bool,
-    expected_sop: dict[str, Any] | None = None,
+    expected_sop: dict[str, Any] | None = None, pixel_scope: str = "fake",
 ) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, Any]]:
     path = root / "run_metadata.json"
     done = json.loads((root / "completed.json").read_text(encoding="utf-8"))
@@ -153,8 +154,8 @@ def read_baseline(
         for key, value in classification_metrics(predictions).items():
             if measured.get(key) != value:
                 raise ValueError(f"COVERAGE EdgeCAM metrics do not match its predictions: {key}")
-        if (measured.get("metric_protocol", {}).get("pixel_scope") != "fake"
-                or measured.get("samples") != sum(row.label for row in rows)
+        if (measured.get("metric_protocol", {}).get("pixel_scope") != pixel_scope
+                or measured.get("samples") != sum(row.label == 1 and (pixel_scope != "valid_fake" or bool(row.mask_relpath)) for row in rows)
                 or any(not isinstance(measured.get(key), (int, float))
                        or not math.isfinite(measured[key]) for key in ("pixel_f1", "iou", "c_f1"))):
             raise ValueError("COVERAGE EdgeCAM evaluation is incomplete")

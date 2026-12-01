@@ -27,18 +27,20 @@ from edge_finer_research.models.checkpoints import load_checkpoint
 from edge_finer_research.models.training import build_model
 from finer_cam_inputs import checked_rows, compare_classification, read_baseline, verify_cache
 from stream_edgecam_fusion import load_or_initialize_state, resize_native, state_path, write_csv_atomic
+from benchmark_cam_cache import add_cache_args, configure_cache, dataset_for, save_cache_receipt, seed_states
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Stream single-reference Finer-CAM epoch max fusion")
     parser.add_argument("--config", type=Path, default=Path("configs/experiment2_finer_cam.toml"))
-    parser.add_argument("--dataset", choices=("casia_v2_val", "coverage_hifi_test"), required=True)
+    parser.add_argument("--dataset", required=True, help="Dataset section from the selected config")
     for name in ("manifest", "image-root", "mask-root", "checkpoint-dir", "baseline-dir",
                  "proposal-dir", "proposal-metadata-dir", "mcg-root", "output-dir"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--verify-only", "--prepare-only", action="store_true")
     action.add_argument("--resume", action="store_true")
+    add_cache_args(parser)
     return parser.parse_args()
 
 
@@ -109,10 +111,12 @@ def load_shared_model(path: Path, shared: dict, *, epoch: int, device: torch.dev
     return model.to(device=device, dtype=torch.float32).eval()
 
 
-def pending_rows(state_dir: Path, rows: list[ManifestRow], index: int, total: int) -> list[int]:
+def pending_rows(state_dir: Path, rows: list[ManifestRow], index: int, total: int, *, reused=()) -> list[int]:
     """Read only counters at the epoch boundary, allowing partial-epoch resume."""
     pending = []
     for item, row in enumerate(rows):
+        if row.sample_id in reused:
+            continue
         path = state_path(state_dir, row.sample_id)
         count = 0
         if path.is_file():
@@ -164,10 +168,12 @@ def run_stream(
     cam_options: dict | None = None, candidate_name: str = "finer_cam",
 ) -> None:
     output, state_dir = args.output_dir, args.output_dir / ".streaming_state"
+    reused = configure_cache(args, rows, contract)
     if initialize_output(output, contract, resume=args.resume):
         print(json.dumps({"status": "already_completed", "output": str(output)}))
         return
     write_json_atomic(output / "run_metadata.json", {"status": "running", **contract})
+    seed_states(args, rows, contract, reused, state_path)
     device = torch.device(config["runtime"]["device"])
     dataset = ManifestClassificationDataset(rows, args.image_root, build_transforms(shared, train=False))
     cam = config["finer_cam"] if cam_options is None else cam_options
@@ -175,7 +181,7 @@ def run_stream(
     total = len(checkpoints)
     verification = None
     for index, path in enumerate(checkpoints):
-        pending = pending_rows(state_dir, rows, index, total)
+        pending = pending_rows(state_dir, rows, index, total, reused=reused)
         if not pending:
             continue
         model = load_shared_model(path, shared, epoch=index + 1, device=device)
@@ -243,6 +249,7 @@ def run_stream(
             "streaming": True, "dtype": "float32",
         })
     write_csv_atomic(output / "image_predictions.csv", predictions)
+    save_cache_receipt(output, rows, contract, state_path)
     write_json_atomic(output / "run_metadata.json", {
         "status": "completed", **contract, "runtime_verification": verification,
         "classification_parity": classification,
@@ -260,14 +267,15 @@ def main() -> None:
     shared_path = args.config.parent / config["baseline_config"]
     shared = load_toml(shared_path)
     protocol(config, shared)
-    dataset = config["datasets"][args.dataset]
+    dataset = dataset_for(args, config)
+    pixel_scope = dataset.get("pixel_scope", "fake")
     output = args.output_dir.resolve()
     for protected in (args.baseline_dir, args.image_root, args.mask_root, args.checkpoint_dir,
                       args.proposal_dir, args.proposal_metadata_dir, args.mcg_root):
         if output.is_relative_to(protected.resolve()) or protected.resolve().is_relative_to(output):
             raise ValueError(f"Finer-CAM output overlaps protected input: {protected}")
     rows = checked_rows(args.manifest, args.image_root, args.mask_root, split=dataset["split"],
-                        expected_samples=dataset["expected_samples"])
+                        expected_samples=dataset["expected_samples"], allow_unmasked_fake=pixel_scope == "valid_fake")
     epochs = int(shared["training"]["epochs"])
     checkpoints = discover_epoch_checkpoints(args.checkpoint_dir, expected_epochs=epochs)
     shared_contract = {
@@ -285,6 +293,7 @@ def main() -> None:
     predictions, counts, baseline = read_baseline(
         args.baseline_dir, rows, {**shared_contract, "config_sha256": sha256_file(shared_path)},
         require_sop=dataset["require_sop_baseline"],
+        pixel_scope=pixel_scope,
         expected_sop={
             "proposal_format": "mcg_hwk",
             "proposal_metadata_dir": str(args.proposal_metadata_dir.resolve()),

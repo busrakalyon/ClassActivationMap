@@ -30,7 +30,7 @@ def require_fields(record: dict, expected: dict, source: str) -> None:
 
 def read_references(
     edge: Path, finer: Path, rows: list[ManifestRow], shared: dict, shared_sha256: str,
-    finer_config: dict, finer_config_sha256: str, mcg: dict, sop: dict,
+    finer_config: dict, finer_config_sha256: str, mcg: dict, sop: dict, *, pixel_scope: str = "fake",
 ) -> tuple[dict, list[dict], dict[str, int], dict]:
     """Compare the recorded checkpoint and input identities without opening checkpoints."""
     edge_meta_path = edge / "run_metadata.json"
@@ -44,7 +44,7 @@ def read_references(
     predictions, counts, edge_reference = read_baseline(
         edge, rows, {**protocol, "config_sha256": shared_sha256,
                      "epsilon": finer_config["normalization_epsilon"]},
-        require_sop=True, expected_sop=sop,
+        require_sop=True, expected_sop=sop, pixel_scope=pixel_scope,
     )
     threshold = edge_reference["pre_sop_pixel_threshold"]
     finer_meta_path = finer / "run_metadata.json"
@@ -88,9 +88,10 @@ def read_references(
         **sop, "status": "completed", "samples": len(rows), "split": shared["split"],
     }, "Finer-CAM SOP")
     measured = read_json(evaluate_path)
+    pixel_count = sum(row.label == 1 and (pixel_scope != "valid_fake" or bool(row.mask_relpath)) for row in rows)
     require_fields(measured, {**classification_metrics(predictions),
-                              "samples": sum(row.label for row in rows)}, "Finer-CAM evaluation")
-    require_fields(measured.get("metric_protocol", {}), {"pixel_scope": "fake"}, "Finer-CAM metric protocol")
+                              "samples": pixel_count}, "Finer-CAM evaluation")
+    require_fields(measured.get("metric_protocol", {}), {"pixel_scope": pixel_scope}, "Finer-CAM metric protocol")
     if any(not isinstance(measured.get(key), (int, float)) or not math.isfinite(measured[key])
            for key in ("pixel_f1", "iou", "c_f1")):
         raise ValueError("Finer-CAM evaluation is incomplete")

@@ -30,7 +30,8 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--split", default="test")
     parser.add_argument("--prediction-suffix", default="__pre_sop.npy")
-    parser.add_argument("--pixel-scope", choices=("fake", "all"), default="fake")
+    parser.add_argument("--pixel-scope", choices=("fake", "all", "valid_fake"), default="fake",
+                        help="valid_fake evaluates only fake rows with a reviewed mask in the manifest")
     parser.add_argument("--report-provenance", action="store_true",
                         help="Record the hashes of evaluation inputs in a separate sidecar")
     args = parser.parse_args()
@@ -59,7 +60,9 @@ def main() -> None:
     per_image: list[dict[str, object]] = []
     ground_truth_hashes: dict[str, str | None] = {}
     for row in rows:
-        if args.pixel_scope == "fake" and row.label == 0:
+        if args.pixel_scope in {"fake", "valid_fake"} and row.label == 0:
+            continue
+        if args.pixel_scope == "valid_fake" and not row.mask_relpath:
             continue
         if row.mask_relpath:
             mask_path = args.mask_root / row.mask_relpath

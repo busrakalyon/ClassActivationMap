@@ -23,13 +23,14 @@ from stream_edgecam_fusion import write_csv_atomic
 from stream_finer_cam_fusion import (
     apply_profile, checkpoint_hashes, initialize_output, protocol, run_stream,
 )
+from benchmark_cam_cache import add_cache_args, dataset_for
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Experiment 3 CAM stages")
     parser.add_argument("--config", type=Path, default=Path("configs/experiment3_fusion.toml"))
     parser.add_argument("--method", choices=("map_average", "contrastive_edgecam"), required=True)
-    parser.add_argument("--dataset", choices=("casia_v2_val", "coverage_hifi_test"), required=True)
+    parser.add_argument("--dataset", required=True, help="Dataset section from the selected config")
     for name in ("manifest", "image-root", "mask-root", "edgecam-dir", "finer-cam-dir",
                  "proposal-dir", "proposal-metadata-dir", "mcg-root", "output-dir"):
         parser.add_argument(f"--{name}", type=Path, required=True)
@@ -37,6 +38,7 @@ def parse_args() -> argparse.Namespace:
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--verify-only", "--prepare-only", action="store_true")
     action.add_argument("--resume", action="store_true")
+    add_cache_args(parser)
     return parser.parse_args()
 
 
@@ -125,9 +127,11 @@ def main() -> None:
         if output.is_relative_to(resolved) or resolved.is_relative_to(output):
             raise ValueError(f"Hybrid output overlaps protected input: {path}")
 
-    dataset = finer_config["datasets"][args.dataset]
+    dataset = dataset_for(args, finer_config)
+    pixel_scope = dataset.get("pixel_scope", "fake")
     rows = checked_rows(args.manifest, args.image_root, args.mask_root, split=dataset["split"],
-                        expected_samples=dataset["expected_samples"], inspect_masks=False)
+                        expected_samples=dataset["expected_samples"], inspect_masks=False,
+                        allow_unmasked_fake=pixel_scope == "valid_fake")
     total = int(shared["training"]["epochs"])
     image_size = int(shared["experiment"]["image_size"])
     same = {
@@ -152,7 +156,7 @@ def main() -> None:
     mcg = verify_cache(rows, args.image_root, args.proposal_dir, args.proposal_metadata_dir, args.mcg_root)
     same, predictions, counts, references = read_references(
         args.edgecam_dir, args.finer_cam_dir, rows, same, sha256_file(shared_path),
-        finer_fields, sha256_file(finer_path), mcg, sop,
+        finer_fields, sha256_file(finer_path), mcg, sop, pixel_scope=pixel_scope,
     )
 
     input_maps = {}
@@ -187,6 +191,13 @@ def main() -> None:
         "mcg_cache": mcg, "sop": sop,
     }
     if args.method == "map_average":
+        if args.reuse_from is not None:
+            raise ValueError("Map Average reuses the two parent CAMs directly")
+        if args.benchmark_audit is not None:
+            contract["benchmark"] = {
+                "audit_path": str(args.benchmark_audit.resolve()), "audit_sha256": sha256_file(args.benchmark_audit),
+                "parent_cams_reused": True, "new_checkpoint_inference_samples": 0,
+            }
         contract.update(
             fusion="equal_weight_map_average_after_baseline_epoch_max",
             source_maps_sha256=hashlib.sha256(json.dumps(input_maps, sort_keys=True).encode()).hexdigest(),

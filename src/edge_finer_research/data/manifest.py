@@ -90,6 +90,7 @@ def validate_manifest(
     image_root: str | Path | None = None,
     mask_root: str | Path | None = None,
     verify_hashes: bool = False,
+    allow_unmasked_fake: bool = False,
 ) -> list[ValidationIssue]:
     """Validate labels, IDs, group isolation and optionally files/hashes.
 
@@ -124,7 +125,7 @@ def validate_manifest(
         if not row.group_id:
             issues.append(ValidationIssue("error", row.sample_id, "group_id is empty"))
         group_splits.setdefault(row.group_id, set()).add(row.split)
-        if row.label == 1 and not row.mask_relpath:
+        if row.label == 1 and not row.mask_relpath and not allow_unmasked_fake:
             issues.append(ValidationIssue("error", row.sample_id, "tampered sample has no mask"))
 
         if image_root_path is not None:

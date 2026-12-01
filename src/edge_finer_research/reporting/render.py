@@ -74,6 +74,15 @@ def render_summary(summary: dict) -> str:
                            if run["dataset"]["ground_truth"]["corrections"]), None)
         note = (f"{cell(correction['published_mask_replacements'])} maske düzeltmesi, "
                 f"{cell(correction['auxiliary_size_exceptions'])} yardımcı maske istisnası") if correction else None
+        benchmark = next((run["dataset"]["benchmark_inventory"] for run in group
+                          if run["dataset"].get("benchmark_inventory")), None)
+        if benchmark:
+            overlap = benchmark.get("overlap_vs_casia_v2") or {}
+            exact = [sum(overlap.get(split, {}).get("exact_right_images_by_label", {}).values())
+                     for split in ("train", "val")]
+            note = f"{benchmark['benchmark_label']}. CASIAv2 kesin train/val {exact[0]}/{exact[1]}."
+            if benchmark["pixel_exclusion_count"]:
+                note += f" Piksel GT dışı {benchmark['pixel_exclusion_count']}."
         datasets.append((title["dataset_name"], title["split"], *sizes, note))
     lines += ["", "## Veri setleri", "", *table(("Veri seti", "Split", "Toplam", "Gerçek", "Sahte", "Not"), datasets)]
     models = sorted({f"{model['backbone']} + {model['classifier']} (`{model['target_cam_layer']}`)"

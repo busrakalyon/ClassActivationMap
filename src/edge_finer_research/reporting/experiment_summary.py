@@ -29,6 +29,8 @@ DATASETS = {
     "casia_v2_val": ("CASIAv2 validation", "val", "casia_v2.csv"),
     "coverage_hifi_test": ("COVERAGE test", "test", "coverage_hifi_test.csv"),
     "casia_v1_test": ("CASIAv1 test", "test", "casia_v1.csv"),
+    "casia_v1_benchmark": ("CASIAv1 (overlap-known)", "test", None),
+    "casia_v1plus_benchmark": ("CASIAv1plus (MVSS-Net)", "test", None),
 }
 
 
@@ -374,7 +376,7 @@ def evaluate_saved(run: Run, files: dict, rows: dict, split: str | None,
         issues.add("diagnostic_missing", "Pozitif sınıf F1 tanısal değeri yok veya geçersiz.")
     protocol = raw.get("metric_protocol")
     values = {key: number(raw.get(key)) for key in METRIC_NAMES}
-    if (not isinstance(protocol, dict) or protocol.get("pixel_scope") not in {"all", "fake"}
+    if (not isinstance(protocol, dict) or protocol.get("pixel_scope") not in {"all", "fake", "valid_fake"}
             or not isinstance(protocol.get("pixel_aggregation"), str)
             or any(values[key] is None or not 0 <= values[key] <= 1 for key in REQUIRED_METRICS)
             or (values["positive_class_f1_diagnostic"] is not None and
@@ -385,7 +387,10 @@ def evaluate_saved(run: Run, files: dict, rows: dict, split: str | None,
     per_image = csv_rows(files["per_image"], issues)
     if not rows or image_predictions is None or per_image is None:
         return empty_metrics, protocol, None, "unbound"
-    pixel_rows = {sid: row for sid, row in rows.items() if protocol["pixel_scope"] == "all" or row.label == 1}
+    pixel_rows = {sid: row for sid, row in rows.items()
+                  if protocol["pixel_scope"] == "all" or (
+                      row.label == 1 and (protocol["pixel_scope"] == "fake" or row.mask_relpath)
+                  )}
     if set(image_predictions) != set(rows) or set(per_image) != set(pixel_rows) or len(pixel_rows) != raw.get("samples"):
         issues.add("evaluation_sample_mismatch", "Tahmin veya metrik örnekleri manifest/scope ile uyuşmuyor.", error=True)
         return empty_metrics, protocol, None, "invalid"
@@ -479,6 +484,39 @@ def collect_run(run: Run, repo: Path, results: Path) -> dict:
 
     provenance = read_object(files["evaluation_provenance"], issues)
     metrics, metric_protocol, gt_hash, binding = evaluate_saved(run, files, rows, split, provenance, issues)
+    benchmark = evidence.get("benchmark") or {}
+    inventory = {}
+    pixel_parity = None
+    if run.dataset in {"casia_v1_benchmark", "casia_v1plus_benchmark"} and metadata:
+        inventory_path = locate(repo, benchmark.get("audit_path"), None)
+        candidate = read_object(inventory_path, issues) if inventory_path else {}
+        if (not inventory_path or sha256_file(inventory_path) != benchmark.get("audit_sha256")
+                or candidate.get("dataset") != run.dataset or candidate.get("manifest_sha256") != manifest_hash
+                or candidate.get("status") != "verified"):
+            issues.add("benchmark_audit_mismatch", "CASIA veri denetimi koşuyla eşleşmiyor.", error=True)
+        else:
+            files["dataset_audit"] = inventory_path
+            inventory = {key: candidate.get(key) for key in (
+                "benchmark_label", "index", "casia_v2_manifest_sha256", "overlap_vs_casia_v2",
+                "overlap_vs_casia_v1", "counts", "error_count", "mask_status", "ground_truth_source",
+                "published_corel_replacements", "corel_source", "corel_provenance", "corel_overlap",
+            )}
+            inventory["pixel_exclusion_count"] = len(candidate.get("pixel_exclusions", []))
+            inventory["outside_published_index_count"] = len(candidate.get("outside_published_index", []))
+            if inventory["pixel_exclusion_count"]:
+                issues.add("invalid_gt_excluded", "CASIA’da bazı sahte örnekler yalnız görüntü metriklerine dahil edildi.")
+            if run.dataset == "casia_v1_benchmark":
+                issues.add("casia_v1_known_overlap", "CASIAv1 literatür karşılaştırmasıdır. CASIAv2 ile bilinen örtüşme ayrı kaydedildi.")
+            elif run.dataset == "casia_v1plus_benchmark":
+                parity_path = run.evaluation / "casia_pixel_parity.json"
+                pixel_parity = read_object(parity_path, issues)
+                if pixel_parity:
+                    files["casia_pixel_parity"] = parity_path
+                    if (pixel_parity.get("passed") is not True or not files["metrics"].is_file()
+                            or pixel_parity.get("casia_v1plus_metrics_sha256") != sha256_file(files["metrics"])):
+                        issues.add("casia_pixel_parity_failed", "CASIAv1/CASIAv1plus P-F1 ve IoU eşitliği doğrulanamadı.", error=True)
+                elif binding in {"hash_bound", "legacy_structural"}:
+                    issues.add("casia_pixel_parity_missing", "CASIAv1plus piksel eşitliği kaydı eksik.")
     parity_file = read_object(files["parity"], issues)
     parity_recorded = evidence.get("classification_parity") or {}
     if parity_file and parity_recorded and parity_file != parity_recorded:
@@ -508,6 +546,7 @@ def collect_run(run: Run, repo: Path, results: Path) -> dict:
         metadata.get("status") == "completed" and done.get("status") == "completed"
         and binding in {"hash_bound", "legacy_structural"}
         and (not run.sop_expected or (sop.get("status") == "completed" and entries is not None))
+        and (run.dataset != "casia_v1plus_benchmark" or bool(pixel_parity))
     )
     legacy_visuals = run.cam.with_name(run.cam.name + "_sop_visualizations") / "visualization_manifest.json"
     failure = evidence.get("status") == "failed" or (attempt.get("status") == "failed" and
@@ -515,7 +554,9 @@ def collect_run(run: Run, repo: Path, results: Path) -> dict:
     status = "failed" if issues.has_errors() or failure else "completed" if complete_evidence else "partial"
     if status != "completed":
         metrics = dict.fromkeys(METRIC_NAMES)
-    pixel_count = (totals[1] if metric_protocol.get("pixel_scope") == "fake" else images) if status == "completed" else None
+    pixel_scope = metric_protocol.get("pixel_scope")
+    pixel_count = (sum(row.label == 1 and bool(row.mask_relpath) for row in selected) if pixel_scope == "valid_fake"
+                   else totals[1] if pixel_scope == "fake" else images) if status == "completed" else None
 
     cfg = locate(repo, evidence.get("shared_config_path") or evidence.get("config_path"),
                  repo / "configs/experiment1_edgecam.toml" if run.provider else None)
@@ -576,6 +617,7 @@ def collect_run(run: Run, repo: Path, results: Path) -> dict:
             "source_revision_count": len(revisions),
             "ground_truth": {"status": binding, "sha256": gt_hash, "corrections": corrections},
             "split": split,
+            "benchmark_inventory": inventory or None,
         },
         "model": {
             "backbone": model.get("architecture"), "classifier": "ArcFace" if "arcface_scale" in model else None,
@@ -594,6 +636,7 @@ def collect_run(run: Run, repo: Path, results: Path) -> dict:
             "total_checkpoints": checkpoints["expected_count"], "valid_epochs_per_image": epochs,
             "nonfinite_cam_count": count(evidence.get("nonfinite_cam_count")),
             "resume_used": attempt.get("resume_used"), "cam_completed": done.get("status") == "completed" if done else None,
+            "benchmark_cache": benchmark or None,
         },
         "sop": {
             "applied": sop.get("status") == "completed" if run.sop_expected else False,
@@ -610,6 +653,7 @@ def collect_run(run: Run, repo: Path, results: Path) -> dict:
             "same_mcg_cache_as_edgecam": None,
         },
         "classification_parity": parity, "metrics": metrics,
+        "casia_pixel_parity": pixel_parity or None,
         "metric_protocol": {
             **metric_protocol, "image_level_samples": images if status == "completed" else None,
             "pixel_level_samples": pixel_count,

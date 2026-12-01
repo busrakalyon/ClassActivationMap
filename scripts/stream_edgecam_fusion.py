@@ -33,6 +33,7 @@ from edge_finer_research.data.dataset import ManifestClassificationDataset, buil
 from edge_finer_research.data.manifest import ManifestRow, read_manifest
 from edge_finer_research.models.checkpoints import checkpoint_sha256, load_checkpoint
 from edge_finer_research.models.training import build_model
+from benchmark_cam_cache import add_cache_args, configure_cache, save_cache_receipt, seed_states
 
 
 def parse_args() -> argparse.Namespace:
@@ -53,6 +54,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--resume", action="store_true")
+    add_cache_args(parser)
     return parser.parse_args()
 
 
@@ -208,8 +210,15 @@ def main() -> None:
     expected_epochs = int(config["training"]["epochs"])
     checkpoints = resolve_checkpoints(args, expected_epochs=expected_epochs)
     device = torch.device(args.device)
+    if args.benchmark_audit:
+        if os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8") != ":4096:8":
+            raise RuntimeError("CASIA benchmark requires CUBLAS_WORKSPACE_CONFIG=:4096:8")
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        torch.use_deterministic_algorithms(True)
     computation_profile = apply_scientific_cam_profile(device, batch_size=args.batch_size)
     contract = run_contract(args, rows, checkpoints, config, computation_profile)
+    reused = configure_cache(args, rows, contract)
     output = args.output_dir
     state_dir = output / ".streaming_state"
     metadata_path = state_dir / "run_contract.json"
@@ -247,6 +256,7 @@ def main() -> None:
             write_json_atomic(external_metadata_path, running_metadata)
 
     state_dir.mkdir(parents=True, exist_ok=True)
+    seed_states(args, rows, contract, reused, state_path)
     dataset = ManifestClassificationDataset(
         rows, args.image_root, build_transforms(config, train=False)
     )
@@ -260,6 +270,8 @@ def main() -> None:
     for checkpoint_index, checkpoint_path in enumerate(checkpoints):
         pending_indices: list[int] = []
         for row in rows:
+            if row.sample_id in reused:
+                continue
             path = state_path(state_dir, row.sample_id)
             state = load_or_initialize_state(
                 path, row, image_size=image_size, checkpoint_index=checkpoint_index
@@ -409,6 +421,15 @@ def main() -> None:
             }
         )
     write_csv_atomic(output / "image_predictions.csv", predictions)
+    save_cache_receipt(output, rows, contract, state_path)
+    completed_metadata = {
+        "status": "completed",
+        **contract,
+        "runtime_verification": runtime_verification,
+    }
+    write_json_atomic(public_metadata_path, completed_metadata)
+    if external_metadata_path is not None:
+        write_json_atomic(external_metadata_path, completed_metadata)
     write_json_atomic(
         completed_path,
         {
@@ -420,14 +441,6 @@ def main() -> None:
             "state_retained": True,
         },
     )
-    completed_metadata = {
-        "status": "completed",
-        **contract,
-        "runtime_verification": runtime_verification,
-    }
-    write_json_atomic(public_metadata_path, completed_metadata)
-    if external_metadata_path is not None:
-        write_json_atomic(external_metadata_path, completed_metadata)
     print(json.dumps({"status": "completed", "output": str(output)}, indent=2))
 
 
