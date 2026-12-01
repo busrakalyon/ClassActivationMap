@@ -121,11 +121,13 @@ def audit_casia(args) -> int:
         "source_manifest": str(args.casia_manifest.resolve()),
         "source_manifest_sha256": sha256_file(args.casia_manifest),
         "ground_truth_source": SOURCES["casia_v1_benchmark"][2],
-        "mask_root": str(args.mask_root.resolve()), "split": "test",
+        "mask_root": str((args.reviewed_mask_view or args.mask_root).resolve()),
+        "original_mask_root": str(args.mask_root.resolve()), "split": "test",
     }
     original_index, original_ref = load_mvss_index(args.v1_index, "CASIAv1.txt")
     v1, details = build_casia(original_index, read_manifest(args.casia_manifest), args.image_root,
-                             args.mask_root, allow_pixel_exclusions=args.allow_pixel_exclusions)
+                             args.mask_root, allow_pixel_exclusions=args.allow_pixel_exclusions,
+                             reviewed_mask_view=args.reviewed_mask_view)
     sets = {"casia_v1_benchmark": (v1, args.image_root.resolve(), original_ref, details)}
     if args.corel_root is not None or args.plus_index is not None:
         if args.plus_index is None or args.corel_root is None or not args.corel_source:
@@ -202,6 +204,7 @@ def main() -> int:
     casia.add_argument("--corel-root", type=Path)
     casia.add_argument("--corel-source", help="Source URL or release identifier of the actual Corel files")
     casia.add_argument("--allow-pixel-exclusions", action="store_true")
+    casia.add_argument("--reviewed-mask-view", type=Path, help="Approved 0369 view; --mask-root stays the Pham source")
     external = commands.add_parser("external")
     external.add_argument("--dataset", choices=tuple(name for name in SOURCES if name not in CASIA_TAGS), required=True)
     external.add_argument("--image-root", type=Path)

@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 
 from PIL import Image
 
+from .casia_mask_review import IMAGE_NAME as REVIEW_IMAGE_NAME, MASK_PATH as REVIEW_MASK_PATH, load_mask_review
 from .manifest import ManifestRow, sha256_file
 from .overlap import exact_cross_matches, fingerprint_image, perceptual_cross_matches, source_cross_matches
 
@@ -129,7 +130,7 @@ def files_by_name(root: Path) -> dict[str, list[Path]]:
 
 
 def build_casia(original_index: list[IndexItem], existing: list[ManifestRow], image_root: Path, mask_root: Path,
-                *, allow_pixel_exclusions: bool) -> tuple[list[ManifestRow], dict]:
+                *, allow_pixel_exclusions: bool, reviewed_mask_view: Path | None = None) -> tuple[list[ManifestRow], dict]:
     records = {}
     for row in existing:
         name = Path(row.image_relpath).name
@@ -137,6 +138,8 @@ def build_casia(original_index: list[IndexItem], existing: list[ManifestRow], im
             raise ValueError(f"CASIAv1 source manifest has a duplicate image or non-test row: {name}")
         records[name] = row
     image_files, mask_files = files_by_name(image_root), files_by_name(mask_root)
+    review = load_mask_review(reviewed_mask_view, mask_root) if reviewed_mask_view is not None else None
+    applied_review = None
     rows, errors, pixel_exclusions = [], [], []
     for item in original_index:
         name = item.image.name
@@ -161,15 +164,31 @@ def build_casia(original_index: list[IndexItem], existing: list[ManifestRow], im
                 candidate = candidates[0].relative_to(mask_root).as_posix()
                 if row.mask_relpath and Path(row.mask_relpath).name != item.mask.name:
                     raise ValueError(f"Source manifest mask disagrees with released index: {row.mask_relpath}")
-                mask_sha = inspect_mask(under(mask_root, candidate), size)
-                if row.mask_sha256 and row.mask_sha256.lower() != mask_sha:
+                source = under(mask_root, candidate)
+                if review is not None and name == REVIEW_IMAGE_NAME:
+                    if (candidate != REVIEW_MASK_PATH.as_posix() or row.sample_id != review["sample_id"]
+                            or image_sha != review["image_sha256"]):
+                        raise ValueError("0369 approved mask belongs to a different image or manifest row")
+                    source_sha = review["original_mask_sha256"]
+                else:
+                    source_sha = inspect_mask(source, size)
+                if row.mask_sha256 and row.mask_sha256.lower() != source_sha:
                     raise ValueError("Mask hash differs from the source manifest")
+                mask_sha = source_sha
+                if reviewed_mask_view is not None:
+                    mask_sha = inspect_mask(under(reviewed_mask_view, candidate), size)
+                    if name == REVIEW_IMAGE_NAME:
+                        if mask_sha != review["derived_mask_sha256"]:
+                            raise ValueError("0369 output differs from the reviewed mask hash")
+                        applied_review = review
+                    elif mask_sha != source_sha:
+                        raise ValueError("Non-0369 mask differs from its original bytes")
                 mask_relpath = candidate
             except (OSError, ValueError) as error:
                 issue = {"image": name, "expected_mask": item.mask.name, "stage": "pixel", "reason": str(error)}
                 pixel_exclusions.append(issue)
                 mask_sha = ""
-                if not allow_pixel_exclusions:
+                if not allow_pixel_exclusions or item.mask.name == REVIEW_MASK_PATH.name:
                     errors.append(issue)
         rows.append(replace(row, dataset="casia_v1_benchmark", image_sha256=image_sha,
                             mask_relpath=mask_relpath, mask_sha256=mask_sha,
@@ -190,6 +209,10 @@ def build_casia(original_index: list[IndexItem], existing: list[ManifestRow], im
     }
     if len({row.sample_id for row in rows}) != len(rows) or len({row.image_relpath for row in rows}) != len(rows):
         errors.append({"stage": "image", "reason": "Duplicate sample ID or image path"})
+    if applied_review is not None:
+        details["mask_preprocessing"] = [applied_review]
+    elif reviewed_mask_view is not None:
+        errors.append({"stage": "pixel", "reason": "The reviewed 0369 mask was not applied"})
     return rows, details
 
 

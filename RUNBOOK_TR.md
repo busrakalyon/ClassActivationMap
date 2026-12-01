@@ -1131,12 +1131,14 @@ Tanımlayıcı standart CAM tamamlanma sözleşmesini ve kardeş `_sop` /
 | NIST16 | 0 / 564 | NC2016 Kickoff provenansı ve MVSS-Net’in yayımladığı 564 manipüle örnek listesi. NIST envanterindeki yaklaşık 1.200 görüntülük Kickoff paketi ile 564 örneklik alt küme ayrı sürümlerdir. |
 
 CASIA maskeleri özgün boyutta ve iki değerli foreground/background olarak
-doğrulanır. Pham/IML-Dataset-Corrections tarafından belgelenen
+doğrulanır. `0369` için yalnız §17.2’deki kaynak ve görsel doğrulama ile
+belgelenen bir binarization uygulanır. Pham/IML-Dataset-Corrections tarafından belgelenen
 `Sp_D_NRN_A_cha0011_sec0011_0542.jpg` dosyası iki yayımlanmış indeksin
 dışındadır. Audit fiziksel dosyanın ve olası maskenin varlığını ayrıca yazar.
 İndekse dahil bir sahte görüntüde geçerli maske yoksa varsayılan audit durur.
 Gerekçe incelendikten sonra yeni audit dizininde `--allow-pixel-exclusions`
-ile o görüntü yalnız görüntü düzeyinde değerlendirilebilir. Kaynak dosyalarda
+ile o görüntü yalnız görüntü düzeyinde değerlendirilebilir. `0369` bu
+genel çıkarma seçeneğiyle atlanamaz. Kaynak dosyalarda
 ve mevcut manifestlerde değişiklik yapılmaz. GT maskesi uydurulmaz.
 [Pham CASIAv1 ve GT](https://github.com/namtpham/casia1groundtruth)
 · [Belgelenen CASIAv1 istisnası](https://github.com/SunnyHaze/IML-Dataset-Corrections#21-casiav10-dataset)
@@ -1178,15 +1180,57 @@ source .venv/bin/activate
 
 CASIA1_ROOT="$HOME/edgecam_data/datasets/CASIA1_ready"
 CASIA1_GT="$HOME/edgecam_data/datasets/CASIA1_groundtruth/CASIA 1.0 groundtruth"
+CASIA1_GT_REVIEW="$HOME/edgecam_data/derived_masks/casia1_reviewed_0369"
+CASIA1_REVIEW_OUT="results/00_metadata/benchmark_audit/0369-preview-$(date -u +%Y%m%dT%H%M%SZ)"
 CASIA2_ROOT="$HOME/edgecam_data/datasets/CASIA2_corrected/casia"
 CASIA_INDEX_DIR="$HOME/edgecam_data/downloads/mvss_casia_indexes"
 MVSS_INDEX_URL="https://raw.githubusercontent.com/dong03/MVSS-Net/cc2aed77a823723015f95e4a6a3e344f3ddb7ccc/data"
 mkdir -p "$CASIA_INDEX_DIR"
 test -s "$CASIA_INDEX_DIR/CASIAv1.txt" || curl -fL "$MVSS_INDEX_URL/CASIAv1.txt" -o "$CASIA_INDEX_DIR/CASIAv1.txt"
+```
 
+`Sp_D_NNN_R_cha0084_sec0061_0369_gt.png` için yayımlanan kaynak RGB PNG,
+384 × 256 ve SHA256
+`49bcac09654d376bdda30cc20a5909353114da65248f7eaa3ce5d36beed07ba9`.
+Sıfır tabanlı `(x, y)` koordinatlarında `(117, 9)` RGB `(64, 64, 64)`,
+`(365, 15)` RGB `(76, 76, 76)` ve `(179, 17)` RGB `(52, 52, 52)`
+değerlerini taşır. Arşiv görüntüsü ve iki kaynak fotoğrafı üzerinde beyaz
+alanın sol alttaki eklenen kano yamasıyla hizası doğrulandı. Kaynakta
+önceden beyaz olan noktalar korunur.
+[Pham GT arşivi](https://github.com/namtpham/casia1groundtruth/blob/c22a1922d820fa6da4fbe030f0dbee8394d5edd2/CASIA%201.0%20groundtruth.zip)
+· [CASIA görüntü arşivi](https://drive.google.com/file/d/14f3jU2VsxTYopgSE1Vvv4hMlFvpAKHUY/view)
+
+```bash
+python scripts/review_casia_0369_mask.py preview \
+  --manifest manifests/casia_v1.csv --image-root "$CASIA1_ROOT" \
+  --mask-root "$CASIA1_GT" --output-dir "$CASIA1_REVIEW_OUT"
+xdg-open "$CASIA1_REVIEW_OUT/overlay_preview.png"
+cat "$CASIA1_REVIEW_OUT/mask_diagnostics.json"
+```
+
+Yerel JPEG’in SHA256 değeri görsel olarak incelenen arşiv JPEG’iyle
+eşleşirse `approve` bu incelemeyi kullanır. JPEG baytları farklıysa
+yerel önizlemede sınırı ve beyaz foreground yönünü kontrol edin.
+Her ikisi uygunsa `approve` komutuna `--confirm-alignment-and-polarity`
+ekleyin. Kaynak PNG hash’i, boyut veya histogram farklıysa işlem durur.
+
+```bash
+python scripts/review_casia_0369_mask.py approve \
+  --preview-dir "$CASIA1_REVIEW_OUT" --output-mask-root "$CASIA1_GT_REVIEW"
+```
+
+Bu adım ayrı bir maske dizini oluşturur. Sadece `0369` gri tona
+çevrilip `>=128` ile 0/255 PNG olarak yazılır. Beklenen sonuç **33.034
+foreground, 65.270 background** pikselidir. Boş veya tam dolu maske
+reddedilir. Diğer dosyalar bayt düzeyinde kopyalanır ve audit sırasında
+özgün maskelerle karşılaştırılır. Onay kaydının işaret ettiği önizleme
+ve JSON’u saklayın. Aynı dizin daha sonra yeniden kullanılabilir.
+
+```bash
 CASIA1_AUDIT="results/00_metadata/benchmark_audit/v1-$(date -u +%Y%m%dT%H%M%SZ)"
 python scripts/audit_benchmarks.py casia \
   --casia-manifest manifests/casia_v1.csv --image-root "$CASIA1_ROOT" --mask-root "$CASIA1_GT" \
+  --reviewed-mask-view "$CASIA1_GT_REVIEW" \
   --v1-index "$CASIA_INDEX_DIR/CASIAv1.txt" \
   --casia-v2-manifest manifests/casia_v2.csv --casia-v2-image-root "$CASIA2_ROOT" \
   --output-dir "$CASIA1_AUDIT"
@@ -1195,7 +1239,10 @@ cat "$CASIA1_AUDIT/casia_v1_benchmark.json"
 
 Audit, CASIAv2 train ve validation için byte SHA256, decode edilmiş RGB
 eşleşmesi, pHash adayları ve dosya adından çıkan kaynak kimliği
-sayılarını ayrı verir. pHash adayları kesin eşleşme sayılmaz.
+sayılarını ayrı verir. pHash adayları kesin eşleşme sayılmaz. Bu tek
+uyuşmazlık giderildiğinde beklenen değerler `images=1720`, `pixels=920`
+ve `error_count=0`. `mask_preprocessing` alanı özgün ve türetilen PNG
+hash’lerini, üç RGB/koordinat kaydını ve dönüşümü taşır.
 
 ```bash
 CASIA1_REPORT="$CASIA1_AUDIT/casia_v1_benchmark.json"
@@ -1219,6 +1266,8 @@ Her yöntem mevcut CAM, SOP, değerlendirme ve görselleştirme kodlarını
 kaynak mevcutsa `COREL_ROOT` değerini doğrulanmış `corel-1k` köküne,
 `COREL_SOURCE` değerini bu dosyaları aldığınız adres veya sürüm kimliğine ayarlayın.
 Başka bir Corel paketinden eksik dosyalar otomatik tamamlanmaz.
+CASIAv1plus aynı `CASIA1_GT_REVIEW` dizinini ve aynı `0369` dönüşüm kaydını
+kullanır.
 
 ```bash
 COREL_ROOT="$HOME/edgecam_data/datasets/corel-1k"
@@ -1227,6 +1276,7 @@ test -s "$CASIA_INDEX_DIR/CASIAv1plus.txt" || curl -fL "$MVSS_INDEX_URL/CASIAv1p
 CASIA_PLUS_AUDIT="results/00_metadata/benchmark_audit/v1plus-$(date -u +%Y%m%dT%H%M%SZ)"
 python scripts/audit_benchmarks.py casia \
   --casia-manifest manifests/casia_v1.csv --image-root "$CASIA1_ROOT" --mask-root "$CASIA1_GT" \
+  --reviewed-mask-view "$CASIA1_GT_REVIEW" \
   --v1-index "$CASIA_INDEX_DIR/CASIAv1.txt" --plus-index "$CASIA_INDEX_DIR/CASIAv1plus.txt" \
   --corel-root "$COREL_ROOT" --corel-source "$COREL_SOURCE" \
   --casia-v2-manifest manifests/casia_v2.csv \
