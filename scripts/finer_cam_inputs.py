@@ -19,12 +19,14 @@ FAKE_SCORE_ATOL = 1e-5
 
 
 def checked_rows(
-    manifest: Path, image_root: Path, mask_root: Path, *, split: str, expected_samples: int
+    manifest: Path, image_root: Path, mask_root: Path, *, split: str, expected_samples: int,
+    inspect_masks: bool = True,
 ) -> list[ManifestRow]:
     rows = [row for row in read_manifest(manifest) if row.split == split]
     if len(rows) != expected_samples or {row.label for row in rows} != {0, 1}:
         raise ValueError(f"Expected {expected_samples} samples of both classes in split={split}")
-    issues = validate_manifest(rows, image_root=image_root, mask_root=mask_root, verify_hashes=True)
+    issues = (validate_manifest(rows, image_root=image_root, mask_root=mask_root, verify_hashes=True)
+              if inspect_masks else validate_manifest(rows))
     errors = [issue for issue in issues if issue.level == "error"]
     if errors:
         raise ValueError(f"Manifest audit failed: {errors[:5]}")
@@ -36,8 +38,10 @@ def checked_rows(
         if not image.is_relative_to(image_root.resolve()) or image in image_paths:
             raise ValueError(f"Unexpected or duplicate image path: {image}")
         image_paths.add(image)
+        if not inspect_masks and row.image_sha256 and sha256_file(image) != row.image_sha256:
+            raise ValueError(f"Image SHA-256 mismatch: {image}")
         paths = [image]
-        if row.mask_relpath:
+        if inspect_masks and row.mask_relpath:
             mask = (mask_root / row.mask_relpath).resolve()
             if not mask.is_relative_to(mask_root.resolve()):
                 raise ValueError(f"Mask is outside its root: {mask}")
@@ -171,7 +175,8 @@ def classification_metrics(predictions: list[dict[str, Any]]) -> dict[str, float
 
 def compare_classification(
     baseline: list[dict[str, Any]], candidate: list[dict[str, Any]],
-    baseline_counts: dict[str, int], candidate_counts: dict[str, int],
+    baseline_counts: dict[str, int], candidate_counts: dict[str, int], *,
+    candidate_name: str = "finer_cam",
 ) -> dict[str, Any]:
     label_diffs, score_diffs, count_diffs = [], [], []
     max_score_diff = 0.0
@@ -195,6 +200,6 @@ def compare_classification(
         "max_abs_fake_probability_difference": max_score_diff,
         "predicted_label_mismatches": label_diffs, "fake_probability_mismatches": score_diffs,
         "valid_epoch_count_mismatches": count_diffs,
-        "baseline_image_metrics": base_metrics, "finer_cam_image_metrics": candidate_metrics,
+        "baseline_image_metrics": base_metrics, f"{candidate_name}_image_metrics": candidate_metrics,
         "epoch_comparison": "aggregate valid counts only; baseline did not save epoch-by-epoch flags",
     }

@@ -11,12 +11,12 @@ from .base import CAMBatch
 
 def require_finite(values: Tensor, name: str) -> None:
     if not torch.isfinite(values).all().item():
-        raise FloatingPointError(f"Finer-CAM received nonfinite {name}")
+        raise FloatingPointError(f"CAM received nonfinite {name}")
 
 
 def comparison_logits(logits: Tensor, *, target: int, reference: int, gamma: float) -> Tensor:
     if logits.ndim != 2 or logits.shape[1] != 2 or {target, reference} != {0, 1}:
-        raise ValueError("Finer-CAM requires two logits and one distinct reference class")
+        raise ValueError("Contrastive CAM requires two logits and one distinct reference class")
     if not math.isfinite(gamma) or gamma < 0:
         raise ValueError("gamma must be finite and nonnegative")
     require_finite(logits, "classifier logits")
@@ -45,8 +45,8 @@ def grad_cam_map(
     return maps
 
 
-class PaperFinerCAM:
-    """Single-reference Finer-CAM on label-free logits, with Grad-CAM channel weights."""
+class BinaryContrastiveCAM:
+    """Collect label-free binary logit gradients for a single-reference CAM."""
 
     def __init__(
         self, model: nn.Module, target_layer: nn.Module, *, gamma: float = 0.6,
@@ -72,10 +72,13 @@ class PaperFinerCAM:
         if not self._capturing:
             return
         if self._activation is not None:
-            raise RuntimeError("Finer-CAM target layer ran more than once")
+            raise RuntimeError("CAM target layer ran more than once")
         if not isinstance(output, Tensor):
-            raise TypeError("Finer-CAM target layer must return a tensor")
+            raise TypeError("CAM target layer must return a tensor")
         self._activation = output
+
+    def project(self, activation: Tensor, gradient: Tensor) -> Tensor:
+        raise NotImplementedError
 
     def extract(self, images: Tensor, target_classes: Tensor | int) -> CAMBatch:
         targets = torch.as_tensor(target_classes, device=images.device, dtype=torch.long)
@@ -84,7 +87,7 @@ class PaperFinerCAM:
         if targets.shape != (images.shape[0],) or not targets.eq(self.target_class).all().item():
             raise ValueError("Target classes must match the configured binary target")
         if images.dtype != torch.float32:
-            raise ValueError("Finer-CAM extraction requires FP32 input")
+            raise ValueError("CAM extraction requires FP32 input")
         self.model.eval()
         self._capturing = True
         try:
@@ -94,14 +97,12 @@ class PaperFinerCAM:
                 if activation is None or not activation.requires_grad:
                     raise RuntimeError("Differentiable target layer activation was not captured")
                 if activation.dtype != torch.float32 or logits.dtype != torch.float32:
-                    raise ValueError("Finer-CAM requires FP32 activations and logits")
+                    raise ValueError("CAM requires FP32 activations and logits")
                 scores = comparison_logits(
                     logits, target=self.target_class, reference=self.reference_class, gamma=self.gamma
                 )
                 gradient, = torch.autograd.grad(scores.sum(), activation)
-                maps = grad_cam_map(
-                    activation.detach(), gradient, normalize=self.normalize, epsilon=self.epsilon
-                )
+                maps = self.project(activation.detach(), gradient)
                 if self.output_size is not None and maps.shape[-2:] != self.output_size:
                     maps = F.interpolate(maps[:, None], self.output_size, mode="bilinear",
                                          align_corners=False)[:, 0]
@@ -116,8 +117,15 @@ class PaperFinerCAM:
         self._hook.remove()
         self._activation = None
 
-    def __enter__(self) -> PaperFinerCAM:
+    def __enter__(self) -> BinaryContrastiveCAM:
         return self
 
     def __exit__(self, *_args: object) -> None:
         self.close()
+
+
+class PaperFinerCAM(BinaryContrastiveCAM):
+    """Single-reference Finer-CAM with Grad-CAM channel weights."""
+
+    def project(self, activation: Tensor, gradient: Tensor) -> Tensor:
+        return grad_cam_map(activation, gradient, normalize=self.normalize, epsilon=self.epsilon)

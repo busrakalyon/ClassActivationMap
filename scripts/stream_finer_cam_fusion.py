@@ -142,17 +142,17 @@ def initialize_output(output: Path, contract: dict, *, resume: bool) -> bool:
     path = state_dir / "run_contract.json"
     if resume:
         if json.loads(path.read_text(encoding="utf-8")) != contract:
-            raise RuntimeError("Finer-CAM resume contract changed; retain existing output")
+            raise RuntimeError("CAM resume contract changed; existing output retained")
         if (output / "completed.json").is_file():
             metadata = json.loads((output / "run_metadata.json").read_text(encoding="utf-8"))
             if (metadata.get("status") != "completed"
                     or not metadata.get("classification_parity", {}).get("passed")
                     or not (output / "image_predictions.csv").is_file()):
-                raise RuntimeError("Completed Finer-CAM run is missing verified classification output")
+                raise RuntimeError("Completed CAM run is missing verified classification output")
             return True
         return False
     if output.exists() and any(output.iterdir()):
-        raise FileExistsError(f"Finer-CAM output exists: {output}; specify --resume")
+        raise FileExistsError(f"CAM output exists: {output}; specify --resume")
     write_json_atomic(path, contract)
     return False
 
@@ -160,7 +160,8 @@ def initialize_output(output: Path, contract: dict, *, resume: bool) -> bool:
 def run_stream(
     args: argparse.Namespace, shared: dict, config: dict, rows: list[ManifestRow],
     checkpoints: list[Path], contract: dict, baseline_predictions: list[dict],
-    baseline_counts: dict[str, int],
+    baseline_counts: dict[str, int], *, extractor_type=PaperFinerCAM,
+    cam_options: dict | None = None, candidate_name: str = "finer_cam",
 ) -> None:
     output, state_dir = args.output_dir, args.output_dir / ".streaming_state"
     if initialize_output(output, contract, resume=args.resume):
@@ -169,7 +170,7 @@ def run_stream(
     write_json_atomic(output / "run_metadata.json", {"status": "running", **contract})
     device = torch.device(config["runtime"]["device"])
     dataset = ManifestClassificationDataset(rows, args.image_root, build_transforms(shared, train=False))
-    cam = config["finer_cam"]
+    cam = config["finer_cam"] if cam_options is None else cam_options
     target, image_size, gate = cam["target_class"], contract["image_size"], contract["classification_gate"]
     total = len(checkpoints)
     verification = None
@@ -181,7 +182,7 @@ def run_stream(
         loader = DataLoader(Subset(dataset, pending), batch_size=1, shuffle=False,
                             num_workers=0, pin_memory=True)
         layer = model.resolve_target_layer(cam["target_layer"])
-        with PaperFinerCAM(
+        with extractor_type(
             model, layer, gamma=cam["gamma"], target_class=target,
             reference_class=cam["reference_class"], epsilon=contract["normalization_epsilon"],
             output_size=(image_size, image_size),
@@ -189,11 +190,11 @@ def run_stream(
             for position, (inputs, _labels, ids) in enumerate(loader):
                 row = rows[pending[position]]
                 if ids[0] != row.sample_id:
-                    raise RuntimeError("Finer-CAM loader sample order changed")
+                    raise RuntimeError("CAM loader sample order changed")
                 state_file = state_path(state_dir, row.sample_id)
                 state = load_or_initialize_state(state_file, row, image_size=image_size, checkpoint_index=index)
                 if state.processed_checkpoint_count != index:
-                    raise RuntimeError(f"Concurrent Finer-CAM update detected for {row.sample_id}")
+                    raise RuntimeError(f"Concurrent CAM update detected for {row.sample_id}")
                 images = inputs.to(device=device, dtype=torch.float32)
                 if position == 0:
                     verification = verify_scientific_cam_runtime(model, images)
@@ -219,20 +220,22 @@ def run_stream(
     for row in rows:
         state = load_state(state_path(state_dir, row.sample_id), expected_sample_id=row.sample_id)
         if state.processed_checkpoint_count != total:
-            raise RuntimeError(f"Incomplete Finer-CAM state: {row.sample_id}")
+            raise RuntimeError(f"Incomplete CAM state: {row.sample_id}")
         predictions.append({"sample_id": row.sample_id, "label": row.label,
                             "predicted_label": state.predicted_class, "fake_score": state.fake_score})
         counts[row.sample_id] = state.valid_count
-    classification = compare_classification(baseline_predictions, predictions, baseline_counts, counts)
+    classification = compare_classification(
+        baseline_predictions, predictions, baseline_counts, counts, candidate_name=candidate_name
+    )
     write_json_atomic(output / "classification_parity.json", classification)
     if not classification["passed"]:
-        raise RuntimeError(f"Finer-CAM vs EdgeCAM classification parity failed: {output / 'classification_parity.json'}")
+        raise RuntimeError(f"{candidate_name} vs EdgeCAM parity failed: {output / 'classification_parity.json'}")
 
     for row in rows:
         state = load_state(state_path(state_dir, row.sample_id), expected_sample_id=row.sample_id)
         fused = resize_native(state.map, row)
         if fused.dtype != np.float32 or not np.isfinite(fused).all():
-            raise RuntimeError(f"Invalid final Finer-CAM for {row.sample_id}")
+            raise RuntimeError(f"Invalid final CAM for {row.sample_id}")
         write_npy_atomic(output / f"{row.sample_id}.npy", fused)
         write_npy_atomic(output / f"{row.sample_id}__pre_sop.npy", fused >= contract["final_threshold"])
         write_json_atomic(output / f"{row.sample_id}.json", {

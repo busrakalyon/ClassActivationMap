@@ -32,6 +32,7 @@ if torch is not None:
     from torch import nn
 
     from edge_finer_research.cams.base import CAMBatch
+    from edge_finer_research.cams.contrastive_edgecam import ContrastiveEdgeCAM
     from edge_finer_research.cams.edgecam import PaperEdgeCAM
     from edge_finer_research.cams.finer_cam import PaperFinerCAM
     from edge_finer_research.models.checkpoints import save_checkpoint_atomic
@@ -185,6 +186,12 @@ class FinerStreamingTests(ScratchTest):
         self.assertTrue(torch.isfinite(result.maps).all())
 
     def test_stream_resume_matches_materialized_and_preserves_baseline_predictions(self):
+        self.exercise_stream_resume(PaperFinerCAM, "finer_cam")
+
+    def test_contrastive_edgecam_stream_resume_matches_materialized(self):
+        self.exercise_stream_resume(ContrastiveEdgeCAM, "contrastive_edgecam")
+
+    def exercise_stream_resume(self, extractor_type, method):
         rows = [
             ManifestRow(sample, "fixture", "val", sample, sample + ".png", sample + "_mask.png",
                         label, width=3, height=4)
@@ -202,7 +209,7 @@ class FinerStreamingTests(ScratchTest):
                 model = EpochModel(epoch).eval()
                 with PaperEdgeCAM(model, model.features) as baseline:
                     prediction = baseline.extract(image[None], 1)
-                with PaperFinerCAM(model, model.features) as candidate:
+                with extractor_type(model, model.features) as candidate:
                     finer = candidate.extract(image[None], 1)
                 prob = float(prediction.logits.softmax(1)[0, 1])
                 valid.append(prob >= 0.5)
@@ -234,12 +241,14 @@ class FinerStreamingTests(ScratchTest):
             with patch.object(streaming, "save_state_atomic", side_effect=interrupt):
                 with self.assertRaisesRegex(InterruptedError, "synthetic interruption"):
                     streaming.run_stream(args, {}, config, rows, checkpoints, contract,
-                                         expected_predictions, expected_counts)
+                                         expected_predictions, expected_counts,
+                                         extractor_type=extractor_type, candidate_name=method)
             args.resume = True
             with self.assertRaisesRegex(RuntimeError, "resume contract changed"):
                 streaming.initialize_output(args.output_dir, {**contract, "final_threshold": 0.1}, resume=True)
             streaming.run_stream(args, {}, config, rows, checkpoints, contract,
-                                 expected_predictions, expected_counts)
+                                 expected_predictions, expected_counts,
+                                 extractor_type=extractor_type, candidate_name=method)
 
         for row in rows:
             sid = row.sample_id
@@ -249,6 +258,8 @@ class FinerStreamingTests(ScratchTest):
             np.testing.assert_array_equal(np.load(args.output_dir / f"{sid}__pre_sop.npy"), actual >= 0.05)
             meta = json.loads((args.output_dir / f"{sid}.json").read_text())
             self.assertEqual(meta["valid_epochs"], expected_counts[sid])
-        self.assertTrue(json.loads((args.output_dir / "classification_parity.json").read_text())["passed"])
+        parity = json.loads((args.output_dir / "classification_parity.json").read_text())
+        self.assertTrue(parity["passed"])
+        self.assertEqual(parity[f"{method}_image_metrics"], parity["baseline_image_metrics"])
         self.assertTrue((args.output_dir / "completed.json").is_file())
         self.assertTrue(streaming.initialize_output(args.output_dir, contract, resume=True))

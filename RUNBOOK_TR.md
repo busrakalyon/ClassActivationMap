@@ -954,3 +954,83 @@ etkinleşir. Bu test güncel kodun `GradCAM` backend'ini açıkça `[real]`
 referansı ve `alpha=0.6` ile çağırır. Toplam 92 test bulunur. Windows CPU
 ortamında resmî kaynaklı parite dahil 90'ı geçti, CUDA gerektiren ikisi atlandı.
 Varsayılan çağrıda isteğe bağlı upstream parite testi de atlanır.
+
+## 15. Deney 3 — İki ayrı hibrit lokalizasyon koşusu
+
+- **A / `map_average`** — `M = 0.5 × M_EdgeCAM + 0.5 × M_FinerCAM`.
+  Girdiler iki baseline'ın ayrı ayrı epoch max-fusion ve özgün boyuta resize
+  aşamalarından geçmiş sürekli FP32 CAM'leridir. Piksel maskesi, yeniden
+  normalizasyon veya model çıkarımı kullanılmaz. `--verify-only` her native
+  CAM'i aynı sample ID'yi taşıyan saklı `.streaming_state` ile karşılaştırır.
+  Eksik durum, yanlış örnek, yanlış boyut/dtype, NaN/Inf ya da `[0,1]` aralığı
+  dışındaki değer (FP32 bilinear yuvarlama payı hariç) hatadır.
+- **B / `contrastive_edgecam`** — etiketsiz ArcFace logits'leri için
+  `J = y_fake − 0.6 × y_real` ve `g = ∂J/∂A`. Bu gradyan mevcut EdgeCAM
+  `paper_edgecam_tensor` fonksiyonuna verilir. EdgeCAM'in konumsal alfa
+  katsayıları, epsilon değeri, pozitif gradyan ağırlıkları, final ReLU,
+  min–max normalizasyonu ve resize sırası korunur. Bu, özgün EdgeCAM ve
+  Finer-CAM formüllerinden türetilmiş araştırma uyarlamasıdır.
+  [EdgeCAM makalesi](https://doi.org/10.1016/j.eswa.2024.123501) · [Finer-CAM makalesi](https://arxiv.org/abs/2501.11309)
+
+Her iki yöntemin sabit ayarları `configs/experiment3_fusion.toml` dosyasındadır.
+Ön kontrol iki baseline'ın manifest SHA256'sını, örnek sırasını, checkpoint
+SHA256 listesini, CAM sözleşmesini, epoch sayılarını ve image-level
+tahminlerini karşılaştırır. Kaynak görüntü hash'leri manifest ve MCG
+metadata'sıyla doğrulanır. A, CNN checkpoint dosyalarını açmaz. B, diskteki
+100 checkpoint'i aynı sayısal sırada doğrular ve `backbone.features.2`
+üzerinden batch 1, eval, deterministik FP32, AMP/TF32 kapalı çıkarım yapar.
+Epoch kapısı `softmax(logits)[fake] >= 0.5` olarak kalır. Geçerli epoch yoksa
+sıfır CAM üretilir. B'de image-level parite bozulursa SOP aşamasından önce
+durur. Baseline arşivleri yalnız örnek başına geçerli epoch sayısını
+sakladığından tek tek epoch kararlarının eşitliği sonradan ispatlanamaz.
+
+MCG accurate top-50 cache'i salt okunur doğrulanır. Ortak SOP Denklem 7–8,
+3×3 çekirdek ve 1 iterasyonla sürekli CAM'e uygulanır. Önceden kullanılan
+piksel eşiği yalnız `__pre_sop.npy` çıktısını etkiler. Ground-truth maskeleri
+CAM ve SOP skorlama girdisi değildir. P-F1 ve IoU sahte örnekler üzerinde
+makro ortalamayla, AUC ve I-F1 tüm örnekler üzerinde hesaplanır. C-F1
+mevcut değerlendirme kodundan gelir.
+
+### Ubuntu çalışma sırası
+
+Önce CASIAv2 validation üzerinde her iki koşuyu doğrulayın ve çalıştırın.
+`--verify-only` çıktı üretmeden girdi denetimi yapar. `--prepare-only` eşdeğerdir.
+
+```bash
+cd ~/Desktop/ClassActivationMap
+git pull --ff-only
+source .venv/bin/activate
+python -m unittest discover -s tests -v
+
+bash scripts/run_hybrid_experiment.sh --method map_average --dataset casia_v2_val --verify-only &&
+  bash scripts/run_hybrid_experiment.sh --method map_average --dataset casia_v2_val
+
+bash scripts/run_hybrid_experiment.sh --method contrastive_edgecam --dataset casia_v2_val --verify-only &&
+  bash scripts/run_hybrid_experiment.sh --method contrastive_edgecam --dataset casia_v2_val
+```
+
+CASIAv2 çalışmaları tamamlanınca aynı ayarlarla COVERAGE'a geçin.
+
+```bash
+bash scripts/run_hybrid_experiment.sh --method map_average --dataset coverage_hifi_test --verify-only &&
+  bash scripts/run_hybrid_experiment.sh --method map_average --dataset coverage_hifi_test
+
+bash scripts/run_hybrid_experiment.sh --method contrastive_edgecam --dataset coverage_hifi_test --verify-only &&
+  bash scripts/run_hybrid_experiment.sh --method contrastive_edgecam --dataset coverage_hifi_test
+```
+
+Kesinti sonrası aynı commit, yöntem ve veri setiyle `--resume` ekleyin. A
+tamamlanmış dosyaların içeriğini doğrular, B epoch durumundan devam eder.
+SOP kesintisinde yalnız tek dosyası yazılmış bir maske/JSON çifti varsa
+Bölüm 13'teki kısmi dosya arşivleme adımını o yöntemin sonuç dizinine
+uygulayın.
+
+Ana CAM'ler `results/04_fusion/<yöntem>/<veri_seti>/` altında kalır.
+SOP, metrik ve görsel dizinleri aynı yöntem kökünde `<veri_seti>_sop`,
+`<veri_seti>_sop_evaluation` ve `<veri_seti>_sop_visualizations` adını alır.
+Metrik JSON'u çalıştırmanın sonunda yazdırılır. `run_metadata.json` iki
+baseline, checkpoint ve MCG kimliğini ve yöntem ayarlarını kaydeder.
+
+COVERAGE baseline sonuçları daha önce incelendi. Buradaki iki COVERAGE
+koşusunu sabit ayarlı karşılaştırma olarak raporlayın. Bağımsız doğrulama
+için daha önce incelenmemiş bir veri seti ve sabit bir protokol kullanın.

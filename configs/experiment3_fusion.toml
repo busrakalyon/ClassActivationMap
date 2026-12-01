@@ -1,0 +1,13 @@
+# Inherit the shared CNN, deterministic profile, datasets and MCG-SOP configuration.
+finer_baseline_config = "experiment2_finer_cam.toml"
+
+[map_average]
+edgecam_weight = 0.5
+finer_cam_weight = 0.5
+stage = "after_epoch_max_and_native_resize_before_sop"
+
+[contrastive_edgecam]
+gamma = 0.6
+target_class = 1
+reference_class = 0
+target_layer = "backbone.features.2"
