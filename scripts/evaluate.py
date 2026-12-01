@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
+import io
 import json
 import math
 from pathlib import Path
@@ -11,6 +13,7 @@ from PIL import Image
 
 from edge_finer_research.data.manifest import read_manifest
 from edge_finer_research.evaluation.metrics import combined_f1, image_metrics, pixel_metrics
+from edge_finer_research.reporting.provenance import write_evaluation_provenance
 
 
 def finite_or_none(value: float) -> float | None:
@@ -28,7 +31,12 @@ def main() -> None:
     parser.add_argument("--split", default="test")
     parser.add_argument("--prediction-suffix", default="__pre_sop.npy")
     parser.add_argument("--pixel-scope", choices=("fake", "all"), default="fake")
+    parser.add_argument("--report-provenance", action="store_true",
+                        help="Record the hashes of evaluation inputs in a separate sidecar")
     args = parser.parse_args()
+    if args.report_provenance and any((args.output_dir / filename).exists()
+                                      for filename in ("metrics.json", "per_image.csv", "evaluation_provenance.json")):
+        raise FileExistsError(f"Existing evaluation retained: {args.output_dir}")
     rows = [row for row in read_manifest(args.manifest) if row.split == args.split]
     by_id = {row.sample_id: row for row in rows}
     if not rows:
@@ -49,14 +57,27 @@ def main() -> None:
             [float(row["fake_score"]) for row in image_rows],
         )
     per_image: list[dict[str, object]] = []
+    ground_truth_hashes: dict[str, str | None] = {}
     for row in rows:
         if args.pixel_scope == "fake" and row.label == 0:
             continue
         if row.mask_relpath:
-            with Image.open(args.mask_root / row.mask_relpath) as source:
-                ground_truth = np.asarray(source.convert("L")) > 0
+            mask_path = args.mask_root / row.mask_relpath
+            if args.report_provenance:
+                data = mask_path.read_bytes()
+                digest = hashlib.sha256(data).hexdigest()
+                if row.mask_sha256 and row.mask_sha256.lower() != digest:
+                    raise ValueError(f"Ground-truth mask differs from the manifest SHA256: {mask_path}")
+                ground_truth_hashes[row.sample_id] = digest
+                with Image.open(io.BytesIO(data)) as source:
+                    ground_truth = np.asarray(source.convert("L")) > 0
+            else:
+                with Image.open(mask_path) as source:
+                    ground_truth = np.asarray(source.convert("L")) > 0
         else:
             ground_truth = np.zeros((row.height, row.width), dtype=bool)
+            if args.report_provenance:
+                ground_truth_hashes[row.sample_id] = None
         prediction_path = args.prediction_dir / f"{row.sample_id}{args.prediction_suffix}"
         prediction = np.load(prediction_path, allow_pickle=False).astype(bool)
         result = pixel_metrics(ground_truth, prediction)
@@ -105,6 +126,8 @@ def main() -> None:
         writer = csv.DictWriter(handle, fieldnames=per_image[0].keys())
         writer.writeheader()
         writer.writerows(per_image)
+    if args.report_provenance:
+        write_evaluation_provenance(args, ground_truth_hashes)
     print(json.dumps(report, indent=2))
 
 

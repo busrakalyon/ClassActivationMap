@@ -43,7 +43,7 @@ exec 9>"$log_root/run.lock"
 flock -n 9 || { printf 'A COVERAGE run already holds the lock.\n' >&2; exit 1; }
 log_dir="$(mktemp -d "$log_root/run.XXXXXXXX")"
 stage=setup
-trap 'printf "Failed in %s. See %s/run.log\n" "$stage" "$log_dir" >&2' ERR
+source scripts/experiment_reporting.sh
 
 stage_output() {
   local output="$1" marker="$2" pending
@@ -64,6 +64,9 @@ stage_output() {
 }
 
 run() {
+  local report_mode=""
+  if [[ -f "$cam/.streaming_state/run_contract.json" ]]; then report_mode=--resume; fi
+  begin_experiment_reporting "$cam" "$report_mode"
   printf 'Log: %s/run.log\n' "$log_dir"
   stage=prepare
   printf '\n[1/8] Prepare manifest and native binary masks\n'
@@ -108,7 +111,7 @@ run() {
 
   stage=mcg_verify
   printf '\n[4/8] Verify MCG cache\n'
-  "$python_bin" scripts/generate_mcg_proposals.py "${mcg_args[@]}" --verify-only
+  "$python_bin" scripts/generate_mcg_proposals.py "${mcg_args[@]}" --verify-only | tee "$log_dir/mcg_verify.json"
 
   stage=streaming
   printf '\n[5/8] Stream EdgeCAM across 100 epochs\n'
@@ -136,13 +139,16 @@ run() {
   stage_output "$evaluation" metrics.json scripts/evaluate.py \
     --manifest "$manifest" --mask-root "$mask_root" --prediction-dir "$sop" \
     --image-predictions "$cam/image_predictions.csv" --split test \
-    --prediction-suffix __post_sop.npy --pixel-scope fake
+    --prediction-suffix __post_sop.npy --pixel-scope fake --report-provenance
 
   stage=visualizations
   printf '\n[8/8] Save SOP visualizations\n'
   stage_output "$visualizations" visualization_manifest.json scripts/visualize_sop_results.py \
     --manifest "$manifest" --image-root "$dataset_root" --mask-root "$mask_root" \
     --fused-cam-dir "$cam" --prediction-dir "$sop" --split test --sample-count 20
+
+  stage=reporting
+  update_experiment_summary
 
   printf '\nCOVERAGE baseline complete. Metrics JSON: %s/%s/metrics.json\n' "$PWD" "$evaluation"
 }

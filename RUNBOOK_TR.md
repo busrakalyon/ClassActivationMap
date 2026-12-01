@@ -644,7 +644,7 @@ python scripts/evaluate.py \
   --prediction-dir results/02_edgecam/casia_v2_val_sop \
   --image-predictions results/02_edgecam/casia_v2_val/image_predictions.csv \
   --output-dir results/02_edgecam/casia_v2_val_sop_evaluation \
-  --split val --prediction-suffix __post_sop.npy --pixel-scope fake
+  --split val --prediction-suffix __post_sop.npy --pixel-scope fake --report-provenance
 
 python scripts/visualize_sop_results.py \
   --manifest manifests/casia_v2.csv \
@@ -654,6 +654,8 @@ python scripts/visualize_sop_results.py \
   --prediction-dir results/02_edgecam/casia_v2_val_sop \
   --output-dir results/02_edgecam/casia_v2_val_sop_visualizations \
   --split val --sample-count 20
+
+python scripts/build_experiment_summary.py --run-dir results/02_edgecam/casia_v2_val
 ```
 
 `evaluate.py` P-F1, IoU, I-F1, AUC ve C-F1 üretir. Ground-truth yalnız bu değerlendirme ve
@@ -716,7 +718,9 @@ python scripts/evaluate.py \
   --prediction-dir "results/02_edgecam/${TEST_TAG}_sop" \
   --image-predictions "results/02_edgecam/$TEST_TAG/image_predictions.csv" \
   --output-dir "results/02_edgecam/${TEST_TAG}_sop_evaluation" \
-  --split test --prediction-suffix __post_sop.npy --pixel-scope fake
+  --split test --prediction-suffix __post_sop.npy --pixel-scope fake --report-provenance
+
+python scripts/build_experiment_summary.py --run-dir "results/02_edgecam/$TEST_TAG"
 ```
 
 Source-disjoint ikincil test çalıştırılacaksa yalnız `TEST_MANIFEST` ve `TEST_TAG` yeni bir shell'de
@@ -1034,3 +1038,82 @@ baseline, checkpoint ve MCG kimliğini ve yöntem ayarlarını kaydeder.
 COVERAGE baseline sonuçları daha önce incelendi. Buradaki iki COVERAGE
 koşusunu sabit ayarlı karşılaştırma olarak raporlayın. Bağımsız doğrulama
 için daha önce incelenmemiş bir veri seti ve sabit bir protokol kullanın.
+
+## 16. Otomatik deney raporları
+
+COVERAGE, Finer-CAM ve hibrit çalıştırıcıları değerlendirme ve görseller
+tamamlanınca ortak rapor üreticisini çağırır. Aşama hataları log dizinine
+kaydedilir ve özet güncellenir. Daha önce tamamlanmış bir koşunun başarısız
+tekrarı ayrı bir deneme bilgisi olarak görünür. Elle yürütülen EdgeCAM
+CASIA adımlarının sonundaki `--run-dir` çağrısı da ana raporu günceller.
+Yeni değerlendirme çağrıları `--report-provenance` ile ayrı
+`evaluation_provenance.json` üretir. Bu dosya manifest, kullanılan GT
+maskeleri, CAM/SOP kayıtları ve değerlendirme dosyalarının hash bağlantılarını taşır.
+
+Önceden üretilmiş tüm sonuçlardan rapor almak için:
+
+```bash
+cd ~/Desktop/ClassActivationMap
+git pull --ff-only
+source .venv/bin/activate
+python scripts/build_experiment_summary.py --all
+cat results/00_metadata/experiment_summary.md
+```
+
+Bu komut kaydedilmiş metadata, manifest, değerlendirme CSV/JSON dosyaları ve
+kısa log izlerini okur. CNN, CAM, MCG, SOP veya metrik hesabı çalıştırmaz.
+Bir koşunun karşılaştırılabilirlik denetimi başarısız olursa rapor yine
+yazılır ve CLI hata kodu döndürür. Uyuşmazlığın nedeni koşunun JSON kaydındadır.
+
+```bash
+# Ana makine-okunabilir kayıt
+cat results/00_metadata/experiment_summary.json
+
+# Tek koşunun raporu
+cat results/04_fusion/contrastive_edgecam/coverage_hifi_test/experiment_summary.md
+cat results/04_fusion/contrastive_edgecam/coverage_hifi_test/experiment_summary.json
+```
+
+Raporlar CAM dizinindeki `experiment_summary.md` ve `experiment_summary.json`
+dosyalarına yazılır. CAM dizini oluşmadan duran koşunun raporu ilgili
+log kökündeki `report/` dizinindedir. Ana JSON’daki `report_path` gerçek
+konumu verir. Rapor başına atomik yazma ve ortak kilit kullanılır.
+Aynı CAM dizinindeki resume tek `run_id` altında kalır.
+
+JSON şeması `schema_version=1`. Ana JSON `status_counts`, `runs` ve
+sayıyla birleştirilmiş `warnings` alanlarını içerir. Tekil koşuda `identity`,
+`dataset`, `model`, `cam`, `sop`, `classification_parity`, `metrics`,
+`metric_protocol`, `sources` ve `warnings` bulunur. Ölçülmeyen değerler
+`null` veya `not_available` olur. Checkpoint'in diskte bulunması işlenmiş
+sayılması için yeterli değildir. Map Average'da kaynak checkpoint sayısı
+ve bu koşunun işlediği checkpoint sayısı ayrı tutulur.
+
+Eski değerlendirmeler `legacy_structural` olarak etiketlenir. Manifest SHA256,
+örnek kimlikleri, görüntü/piksel sayıları ve mevcut bitiş logu kontrol edilir.
+Eski dosyalarda aynı örnekleri kullanan başka bir değerlendirmenin değiştirilmiş
+dosyasını kesin olarak tanımak için provenance gerekir. Yeni `hash_bound`
+değerlendirmelerde dosya hash’leri çapraz doğrulanır. GT maskesi kimliği,
+split, manifest, checkpoint seti veya metrik/SOP protokolü eşleşmediğinde
+P-F1 farkı ve en iyi değer vurgusu uygulanmaz. COVERAGE daha önce incelenmiş
+veridir ve bu rapor onu kör doğrulama olarak etiketlemez.
+
+Gelecek yöntemler `results/<yöntem>/<koşu>/reporting.json` ile kayıt
+olabilir. Örnek tanımlayıcı:
+
+```json
+{
+  "schema_version": 1,
+  "experiment_id": "4",
+  "method": "Yeni yöntem",
+  "dataset": "casia_v2_val",
+  "dataset_name": "CASIAv2 validation",
+  "split": "val",
+  "manifest_name": "casia_v2.csv",
+  "sop_expected": true
+}
+```
+
+Tanımlayıcı standart CAM tamamlanma sözleşmesini ve kardeş `_sop` /
+`_sop_evaluation` dizinlerini kullanır. SOP’siz standart değerlendirmede
+`sop_expected: false` ve kardeş `_evaluation` kullanılır. Koşu sonunda
+`build_experiment_summary.py --run-dir <CAM-dizini>` çağrısı yeterlidir.

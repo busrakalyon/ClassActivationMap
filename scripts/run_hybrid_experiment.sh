@@ -84,7 +84,7 @@ exec 9>"$log_root/run.lock"
 flock -n 9 || { printf 'Hybrid run is already active: %s/%s\n' "$method" "$dataset" >&2; exit 1; }
 log_dir="$(mktemp -d "$log_root/run.XXXXXXXX")"
 stage=setup
-trap 'printf "Failed in %s. See %s/run.log\n" "$stage" "$log_dir" >&2' ERR
+source scripts/experiment_reporting.sh
 
 stage_output() {
   local destination="$1" marker="$2" pending
@@ -105,6 +105,7 @@ stage_output() {
 }
 
 run() {
+  begin_experiment_reporting "$output" "$mode"
   printf 'Log: %s/run.log\n' "$log_dir"
   stage=preflight_and_cam
   local -a cam_resume=() sop_resume=()
@@ -122,12 +123,15 @@ run() {
   stage_output "$evaluation" metrics.json scripts/evaluate.py \
     --manifest "$manifest" --split "$split" --mask-root "$mask_root" \
     --prediction-dir "$sop" --image-predictions "$output/image_predictions.csv" \
-    --prediction-suffix __post_sop.npy --pixel-scope fake
+    --prediction-suffix __post_sop.npy --pixel-scope fake --report-provenance
 
   stage=visualizations
   stage_output "$visualizations" visualization_manifest.json scripts/visualize_sop_results.py \
     --manifest "$manifest" --split "$split" --image-root "$image_root" --mask-root "$mask_root" \
     --fused-cam-dir "$output" --prediction-dir "$sop" --sample-count 20
+
+  stage=reporting
+  update_experiment_summary
 
   printf 'Metrics JSON: %s\n' "$evaluation/metrics.json"
   cat "$evaluation/metrics.json"
