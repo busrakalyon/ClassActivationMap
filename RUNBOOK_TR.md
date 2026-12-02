@@ -1368,3 +1368,127 @@ cat results/02_edgecam/casia_v1plus_benchmark/experiment_summary.md
 overlap sayılarını, geçerli piksel örneği sayısını ve cache reuse bilgisini
 taşır. Gerçek benchmark sonuçları yalnızca başarıyla yazılmış
 `metrics.json` ve doğrulanan koşu kayıtlarından okunur.
+
+## 18. Deney 4–5 ve altı yöntemli benchmark
+
+`configs/experiment45_attention.toml` ölçüm öncesi sabitlenmiş ayarları
+taşır. Aynı ArcFace logits ile image-level tahminler ve fake olasılığı
+üzerindeki `>=0.5` epoch kapısı korunur. Saklanan epoch sayısıyla
+parite ölçülür. Eski checkpoint başına kapı kararları mevcut değildir.
+
+- SG-CECAM yalnızca SOP skorunu değiştirir. Native RGB, model yükleyicisi
+  gibi EXIF dönüşümü olmadan decode edilir. FP32 Sobel magnitude, pozitif
+  değerlerin lineer P99’una bölünür ve [0,1]’e kırpılır. Skor
+  `sum_FP64(B * C * (0.75 + 0.25 * G))`. Sabit görüntüde `G=0`.
+  Girdi hatası örnek kimliğiyle yazılır. Başarılı koşuda aynı CECAM
+  CAM’leri ve MCG cache’i kullanıldığı doğrulanır.
+- GDA-CECAM, `y_fake - 0.6*y_real` için hesaplanan tek gradyanı
+  kullanır. EdgeCAM’in alfa paydası ve işaretli kanal katkısı korunur.
+  FP32 kanal ve uzamsal ölçekler örnek başına normalize edilir. Her iki
+  beta 0.25. ReLU kanal toplamından sonra uygulanır. Min–max, model
+  boyutuna resize, epoch max-fusion ve native resize sırası korunur.
+  GDA’da SOP standarttır.
+- CBAM kanal ve uzamsal ağırlıklandırmayı ardışık olarak uygular.
+  DANet uzamsal ve kanal bağımlılıklarını ayrı modüllerle modeller.
+  Bunlar motivasyondur. GDA eğitimsiz bir CAM projeksiyonudur.
+  [CBAM](https://www.ecva.net/papers/eccv_2018/papers_ECCV/html/Sanghyun_Woo_Convolutional_Block_Attention_ECCV_2018_paper.php)
+  · [DANet](https://openaccess.thecvf.com/content_CVPR_2019/html/Fu_Dual_Attention_Network_for_Scene_Segmentation_CVPR_2019_paper.html)
+  · [EdgeCAM](https://doi.org/10.1016/j.eswa.2024.123501)
+  · [Finer-CAM](https://arxiv.org/abs/2501.11309)
+
+### 18.1 Envanter ve ön kontrol
+
+Bu değişikliklerin bulunduğu çalışma ağacını ve mevcut sanal ortamı kullanın.
+§17’deki CASIA audit’i train/val overlap sayılarını ve 0369 kaydını
+üretmelidir. §13’teki COVERAGE build kaydı doğrulanır. SG ön kontrolü
+checkpoint içeriklerini açmaz. GDA sıralı 100 checkpoint SHA256’sını
+okur. Her iki koşu gerçek görüntü/GT kimliklerini, native boyutu, CECAM
+CAM durumunu ve MCG cache’ini denetler.
+
+```bash
+cd ~/Desktop/ClassActivationMap
+source .venv/bin/activate
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+python -m unittest discover -s tests -p 'test_attention_experiments.py' -v
+python -m unittest discover -s tests -v
+python scripts/run_full_benchmark.py --verify-only
+```
+
+Envanter bütün veri setlerini yoklar. Bir veri seti engellendiğinde diğer
+veri setleri denetlenir. Çıkış kodu 1, en az bir engeli veya hatayı bildirir.
+`results/00_metadata/full_benchmark_progress.json` ve
+`full_benchmark_logs/` her aşamanın kısa durumunu ve varsa log yolunu verir.
+Belirli bir audit seçmek için `--audit casia_v1_benchmark=/tam/yol/audit.json`
+kullanılabilir. Tamamlanmış CASIA baseline kendi audit yolunu sabitler.
+
+Columbia, IMD2020 ve NIST16 için §17.4 envanterini kullanın. Yetkili kaynak,
+GT semantiği ve doğru sürüm doğrulandıktan sonra aynı `audit_benchmarks.py
+external` komutuna `--reviewed-manifest`, `--reviewed-source`,
+`--mask-root` ve `--confirm-source-provenance` ekleyin. IMD2020 için
+`--reference-pairs`, NIST16 için yayımlanmış
+[sabit NIST16.txt](https://github.com/dong03/MVSS-Net/blob/cc2aed77a823723015f95e4a6a3e344f3ddb7ccc/data/NIST16.txt)
+ile `--published-index` verin. GT ve edinim kanıtı yoksa onay vermeyin.
+Doğrulanmış audit’i tam çalıştırıcıya `--audit DATASET=PATH` ile bağlayın.
+Columbia fake-only sonuçları ayrı kalır.
+
+### 18.2 Pilot, tam koşu ve devam
+
+```bash
+python scripts/run_attention_benchmark.py --dataset casia_v2_val --pilot attention_check --verify-only
+python scripts/run_attention_benchmark.py --dataset casia_v2_val --pilot attention_check
+
+python scripts/run_full_benchmark.py --dataset casia_v2_val --run-missing-baselines
+python scripts/run_full_benchmark.py --run-missing-baselines
+```
+
+Pilot iki gerçek ve iki sahte örneği manifest sırasıyla seçer, aynı
+100 epoch dizisini kullanır ve ana tabloya girmez. Örnek kimlikleri,
+epoch listesi ve GDA ağırlıklarının gözlenen değişkenliği
+`results/00_metadata/attention_pilots/<dataset>/<pilot>/` altında tutulur.
+Kesilen pilot için aynı komuta `--resume` ekleyin. Tekrar koşusu ayrı
+bir pilot adıyla açılabilir. Tam başlatıcı her yeni yöntem için uygun
+durumdan devam eder. Tek bir yöntem için örnek devam komutu:
+
+```bash
+python scripts/run_attention_benchmark.py --dataset casia_v2_val --method gda_cecam --resume
+```
+
+Bir veri setinde MCG eksikse önce envanteri onaylayın ve o satırı
+`--dataset <dataset> --run-missing-baselines --prepare-mcg` ile başlatın.
+Mevcut cache doğrulanır ve aynı paylaşım dizininde yalnız eksik örnekler
+üretilir. COVERAGE EdgeCAM eksikse §13’te incelenen SHA256’yı
+`--coverage-review-sha256` ile verin ve düzeltme kökünü dışa aktarın.
+Yeni yöntemlerin çalıştırıcısı MCG üretmez.
+
+Yeni koşular `results/07_attention/<method>/<dataset>` ve komşu
+`_sop`, `_sop_evaluation` dizinlerine yazar. SG için CAM dosyaları
+kopyalanmaz. `_sop/selection_diagnostics.json` seçim, final maske, CAM
+değişimi, sıfır harita ve Sobel durumunu sayar. Deney, değerlendirme
+ve hash kayıtları tamamlanınca `benchmark_completed.json` üretir.
+`_sop_evaluation/paired_diagnostics.json` ve varsa
+`paired_pixel_differences.csv` eşleştirilmiş mutlak [0,1] farkları verir.
+CASIAv1plus yeni GDA durumlarını tam protokol/kimlik eşliğiyle paylaşır.
+Önceki koşu güvenle bağlanamıyorsa aynı sabit protokolle hesaplanır.
+Ortak fake/GT ile aynı SOP girdileri bağımsız lokalizasyon tekrarı değildir.
+
+Ana altı yöntemi ilgili benchmarkta tamamlayınca isteğe bağlı ayrı
+ablation koşularını `--method gda_sobel`, `--method gda_channel_only` veya
+`--method gda_spatial_only` ile başlatın. Birleşik koşu, tamamlanmış
+GDA native CAM’ini kullanır.
+
+### 18.3 Rapor
+
+```bash
+python scripts/build_experiment_summary.py --all --benchmark
+cat results/00_metadata/full_benchmark.md
+```
+
+`full_benchmark.json` ve mevcut ana özet, doğrulanmış gerçek
+`metrics.json` ve `per_image.csv` dosyalarından üretilir. Yedi sürümün
+her birinde altı yöntem hücresi bulunur. Literatür satırları Zhou vd.
+Tablo 1, 3 ve 4’ten gelir. Tablo 5 IoU, genel metrik sütununa alınmaz.
+P-F1/IoU geçerli GT’li sahtelerde görüntü başına makro ortalamadır.
+I-F1, duyarlılık ve özgüllüğün harmonik ortalamasıdır. C-F1, I-F1 ve
+P-F1’in harmonik ortalamasıdır. NIST16 fake-only kapsamda image AUC,
+I-F1, özgüllük ve C-F1 null olur.

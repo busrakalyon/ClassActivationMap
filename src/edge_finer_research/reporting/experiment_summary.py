@@ -25,12 +25,22 @@ METHODS = {
     "04_fusion/map_average": ("3A", "Map Average", "map_average"),
     "04_fusion/contrastive_edgecam": ("3B", "Contrastive EdgeCAM", "contrastive_edgecam"),
 }
+ATTENTION_METHODS = {
+    "07_attention/sg_cecam": ("4", "SG-CECAM", "sg_cecam"),
+    "07_attention/gda_cecam": ("5", "GDA-CECAM", "gda_cecam"),
+    "07_attention/gda_sobel": ("5A", "GDA + Sobel ablation", "gda_sobel"),
+    "07_attention/gda_channel_only": ("5B", "GDA channel ablation", "gda_channel_only"),
+    "07_attention/gda_spatial_only": ("5C", "GDA spatial ablation", "gda_spatial_only"),
+}
 DATASETS = {
     "casia_v2_val": ("CASIAv2 validation", "val", "casia_v2.csv"),
     "coverage_hifi_test": ("COVERAGE test", "test", "coverage_hifi_test.csv"),
     "casia_v1_test": ("CASIAv1 test", "test", "casia_v1.csv"),
     "casia_v1_benchmark": ("CASIAv1 (overlap-known)", "test", None),
     "casia_v1plus_benchmark": ("CASIAv1plus (MVSS-Net)", "test", None),
+    "columbia_full": ("Columbia color uncompressed", "test", None),
+    "imd2020_real_life": ("IMD2020 real-life", "test", None),
+    "nist16_nc2016": ("NIST16 / NC2016", "test", None),
 }
 
 
@@ -70,7 +80,7 @@ def git_information(repo: Path) -> dict:
 
 def discover_runs(results: Path) -> list[Run]:
     runs: dict[Path, Run] = {}
-    for relative, (experiment_id, method, provider) in METHODS.items():
+    for relative, (experiment_id, method, provider) in {**METHODS, **ATTENTION_METHODS}.items():
         directory = results / relative
         tags = set()
         if directory.is_dir():
@@ -264,7 +274,7 @@ def checkpoint_stats(metadata: dict, done: dict, progress: dict, issues: Issues)
     discovered = next(iter(lengths)) if len(lengths) == 1 else None
     if expected is not None and discovered is not None and expected != discovered:
         issues.add("checkpoint_mismatch", "Beklenen ve kaydedilen checkpoint sayısı farklı.", error=True)
-    reused = metadata.get("cam_provider") == "map_average"
+    reused = metadata.get("cam_provider") in {"map_average", "sg_cecam", "gda_sobel"}
     processed = count(progress.get("completed_checkpoint_count"))
     if done.get("status") == "completed":
         total = count(done.get("total_epochs"))
@@ -376,9 +386,17 @@ def evaluate_saved(run: Run, files: dict, rows: dict, split: str | None,
         issues.add("diagnostic_missing", "Pozitif sınıf F1 tanısal değeri yok veya geçersiz.")
     protocol = raw.get("metric_protocol")
     values = {key: number(raw.get(key)) for key in METRIC_NAMES}
+    required = set(REQUIRED_METRICS)
+    if provenance and isinstance(protocol, dict):
+        if protocol.get("image_f1") == "not_computed" and {row.label for row in rows.values()} == {1}:
+            required -= {"image_auc", "image_f1", "c_f1"}
+            if any(raw.get(key) is not None for key in ("image_auc", "image_f1", "c_f1", "specificity_diagnostic")):
+                issues.add("invalid_single_class_metrics", "Tek sınıfta tanımsız görüntü metrikleri raporlanmış.", error=True)
+        if raw.get("samples") == 0 and raw.get("pixel_metrics_note"):
+            required -= {"pixel_f1", "iou", "c_f1"}
     if (not isinstance(protocol, dict) or protocol.get("pixel_scope") not in {"all", "fake", "valid_fake"}
             or not isinstance(protocol.get("pixel_aggregation"), str)
-            or any(values[key] is None or not 0 <= values[key] <= 1 for key in REQUIRED_METRICS)
+            or any(values[key] is None or not 0 <= values[key] <= 1 for key in required)
             or (values["positive_class_f1_diagnostic"] is not None and
                 not 0 <= values["positive_class_f1_diagnostic"] <= 1)):
         issues.add("metric_protocol_invalid", "Metrik alanları veya değerlendirme protokolü geçersiz.", error=True)
@@ -507,7 +525,7 @@ def collect_run(run: Run, repo: Path, results: Path) -> dict:
                 issues.add("invalid_gt_excluded", "CASIA’da bazı sahte örnekler yalnız görüntü metriklerine dahil edildi.")
             if run.dataset == "casia_v1_benchmark":
                 issues.add("casia_v1_known_overlap", "CASIAv1 literatür karşılaştırmasıdır. CASIAv2 ile bilinen örtüşme ayrı kaydedildi.")
-            elif run.dataset == "casia_v1plus_benchmark":
+            elif run.dataset == "casia_v1plus_benchmark" and run.experiment_id in {"1", "2", "3A", "3B"}:
                 parity_path = run.evaluation / "casia_pixel_parity.json"
                 pixel_parity = read_object(parity_path, issues)
                 if pixel_parity:
@@ -546,12 +564,39 @@ def collect_run(run: Run, repo: Path, results: Path) -> dict:
         metadata.get("status") == "completed" and done.get("status") == "completed"
         and binding in {"hash_bound", "legacy_structural"}
         and (not run.sop_expected or (sop.get("status") == "completed" and entries is not None))
-        and (run.dataset != "casia_v1plus_benchmark" or bool(pixel_parity))
+        and (run.dataset != "casia_v1plus_benchmark" or run.experiment_id not in {"1", "2", "3A", "3B"} or bool(pixel_parity))
     )
     legacy_visuals = run.cam.with_name(run.cam.name + "_sop_visualizations") / "visualization_manifest.json"
     failure = evidence.get("status") == "failed" or (attempt.get("status") == "failed" and
         not attempt.get("prior_completed") and not (attempt.get("legacy") and legacy_visuals.is_file()))
     status = "failed" if issues.has_errors() or failure else "completed" if complete_evidence else "partial"
+    attention = {}
+    if run.experiment_id in {item[0] for item in ATTENTION_METHODS.values()}:
+        attempts = sorted((results / "00_metadata/attention_attempts" / run.dataset
+                           / str(run.provider)).glob("attempt.*.json"), key=lambda path: path.stat().st_mtime_ns)
+        if attempts:
+            recorded_attempt = read_object(attempts[-1], issues)
+            if recorded_attempt:
+                attempt = {**attempt, **recorded_attempt, "resume_used": recorded_attempt.get("resume")}
+                if status == "partial" and recorded_attempt.get("status") == "failed":
+                    status = "failed"
+        path_attention = run.cam / "benchmark_completed.json"
+        if path_attention.is_file():
+            attention = read_object(path_attention, issues)
+            files["benchmark_completion"] = path_attention
+            attested = attention.get("file_sha256", {})
+            required_artifacts = tuple(files[key] for key in ("cam_metadata", "parity", "sop_completion",
+                                       "sop_selection_index", "metrics", "per_image", "evaluation_provenance"))
+            if (attention.get("status") != "completed" or attention.get("samples") != images
+                    or not isinstance(attested, dict)
+                    or any(path.relative_to(results).as_posix() not in attested for path in required_artifacts)
+                    or any(not (results / name).resolve().is_relative_to(results)
+                           or not (results / name).is_file() or sha256_file(results / name) != expected
+                           for name, expected in attested.items())):
+                issues.add("attention_completion_mismatch", "Deney 4/5 tamamlanma hash kaydı uyuşmuyor.", error=True)
+                status = "failed"
+        elif status == "completed":
+            status = "partial"
     if status != "completed":
         metrics = dict.fromkeys(METRIC_NAMES)
     pixel_scope = metric_protocol.get("pixel_scope")
@@ -609,6 +654,7 @@ def collect_run(run: Run, repo: Path, results: Path) -> dict:
             "config_identifier": evidence.get("config_sha256"), "config_path": evidence.get("config_path"),
             "started_at": evidence.get("started_at") or origin.get("started_at"),
             "finished_at": evidence.get("finished_at") or origin.get("finished_at"),
+            "duration_seconds": attempt.get("seconds"),
         },
         "dataset": {
             "images": images, "authentic": totals[0], "fake": totals[1],
@@ -624,7 +670,7 @@ def collect_run(run: Run, repo: Path, results: Path) -> dict:
             "target_cam_layer": layer,
             "class_indices": (dict(zip(cfg_value["experiment"]["class_names"], range(len(cfg_value["experiment"]["class_names"]))))
                               if cfg_value.get("experiment", {}).get("class_names") else None),
-            "retrained_for_run": False if run.provider in {method[2] for method in METHODS.values()} else evidence.get("model_retrained"),
+            "retrained_for_run": False if run.provider in {method[2] for method in {**METHODS, **ATTENTION_METHODS}.values()} else evidence.get("model_retrained"),
             "checkpoints": checkpoints,
         },
         "cam": {
@@ -653,6 +699,11 @@ def collect_run(run: Run, repo: Path, results: Path) -> dict:
             "same_mcg_cache_as_edgecam": None,
         },
         "classification_parity": parity, "metrics": metrics,
+        "attention_diagnostics": {key: attention.get(key) for key in ("selection_diagnostics", "paired_diagnostics")} if attention else None,
+        "metric_diagnostics": {
+            key: number(read_object(files["metrics"], Issues()).get(key)) if status == "completed" else None
+            for key in ("sensitivity_diagnostic", "specificity_diagnostic")
+        },
         "casia_pixel_parity": pixel_parity or None,
         "metric_protocol": {
             **metric_protocol, "image_level_samples": images if status == "completed" else None,
@@ -700,6 +751,8 @@ def compare_runs(runs: list[dict]) -> None:
             run["comparison_key"] = None
         if run["comparison_key"] and run["comparison_key"] == reference["comparison_key"]:
             baseline = reference["metrics"]["pixel_f1"]
+            if baseline is None or run["metrics"]["pixel_f1"] is None:
+                continue
             delta = run["metrics"]["pixel_f1"] - baseline
             run["delta_vs_edgecam"] = {
                 "reference_run_id": reference["identity"]["run_id"],

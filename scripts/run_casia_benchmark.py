@@ -271,6 +271,8 @@ def main() -> None:
     parser.add_argument("--checkpoint-dir", type=Path, default=Path("results/01_shared_training/checkpoints"))
     parser.add_argument("--mcg-root", type=Path, default=Path.home() / "edgecam_tools/mcg/pre-trained")
     parser.add_argument("--matlab-bin", type=Path, default=Path.home() / "edgecam_tools/MATLAB/bin/matlab")
+    parser.add_argument("--reuse-completed", action="store_true",
+                        help="Use verified archived evaluations from an older commit")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--verify-only", action="store_true")
     mode.add_argument("--prepare-mcg", action="store_true", help="Generate only missing, audited MCG entries")
@@ -308,8 +310,25 @@ def main() -> None:
         print(json.dumps({"status": "verified", "dataset": args.dataset, "checkpoint_count": len(paths),
                           "checkpoint_set_sha256": fingerprint(checkpoint_hashes), "mcg": receipt}, indent=2), flush=True)
         if not args.verify_only and not args.prepare_mcg:
+            archived = set()
+            if args.reuse_completed:
+                from edge_finer_research.reporting.experiment_summary import build_summary
+                manifest_sha = sha256_file(manifest)
+                checkpoint_set = fingerprint(checkpoint_hashes)
+                for run in build_summary(REPO, RESULTS)["runs"]:
+                    identity = run["identity"]
+                    cache = run["sop"]
+                    if (identity["dataset"] == args.dataset and identity["status"] == "completed"
+                            and run["dataset"]["manifest_sha256"] == manifest_sha
+                            and run["model"]["checkpoints"]["checkpoint_set_sha256"] == checkpoint_set
+                            and cache["mcg_cache_path"] == str(proposals)
+                            and cache["mcg_cache_sha256"] in (None, receipt["sample_npz_and_metadata_sha256"])):
+                        archived.add(Path(run["run_directory"]))
             for method in METHODS:
-                run_method(method, args, manifest, image_root, mask_root, proposals, metadata, receipt)
+                if artifact_dir(method, args.dataset) in archived:
+                    print(f"Reusing verified CASIA evaluation: {artifact_dir(method, args.dataset)}")
+                else:
+                    run_method(method, args, manifest, image_root, mask_root, proposals, metadata, receipt)
 
 
 if __name__ == "__main__":

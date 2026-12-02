@@ -171,6 +171,8 @@ def classification_metrics(predictions: list[dict[str, Any]]) -> dict[str, float
         [item["predicted_label"] for item in predictions],
         [item["fake_score"] for item in predictions],
     )
+    if len({item["label"] for item in predictions}) != 2:
+        return {"image_auc": None, "image_f1": None}
     return {"image_auc": metrics.auc, "image_f1": metrics.paper_f1}
 
 

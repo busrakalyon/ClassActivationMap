@@ -8,7 +8,7 @@ from pathlib import Path
 
 from edge_finer_research.data.benchmarks import (
     CASIA_TAGS, SOURCES, build_casia, build_plus, files_by_name, fingerprints,
-    inspect_image, inspect_mask, inventory_counts, load_mvss_index, overlap_counts,
+    inspect_image, inspect_mask, inventory_counts, load_mvss_index, normalized_index_digest, overlap_counts,
     reconcile_indexes, under,
 )
 from edge_finer_research.data.manifest import read_manifest, sha256_file, write_manifest
@@ -111,6 +111,33 @@ def scan_external(args) -> dict:
             result["reference_pairs"] = inspect_reference_pairs(
                 args.reference_pairs, rows, args.image_root, args.mask_root,
             )
+        if getattr(args, "confirm_source_provenance", False):
+            blockers = []
+            if errors:
+                blockers.append("Reviewed manifest failed the native image and GT audit")
+            if args.dataset == "columbia_full" and result.get("official_columbia_directory_counts") != {
+                "4cam_auth": real, "4cam_splc": fake
+            }:
+                blockers.append("Original Columbia TIFF/BMP distribution counts differ")
+            if args.dataset == "imd2020_real_life":
+                pairs = result.get("reference_pairs") or {}
+                if pairs.get("reviewed_fakes") != fake or pairs.get("errors") or pairs.get("missing_fake_references"):
+                    blockers.append("A complete, reviewed IMD original/fake crosswalk is required")
+            if args.dataset == "nist16_nc2016":
+                index = getattr(args, "published_index", None)
+                digest = "d710a195f73d8982824864f25e3a54cd46fcefc4ec6d173beb2a51880b241794"
+                if not index or normalized_index_digest(index.read_text(encoding="utf-8")) != digest:
+                    blockers.append("The pinned MVSS-Net 564-probe NIST16 index is required")
+                else:
+                    pairs = {(Path(img).name, Path(mask).name) for img, mask, _ in
+                             (line.split() for line in index.read_text(encoding="utf-8").splitlines() if line.strip())}
+                    if pairs != {(Path(row.image_relpath).name, Path(row.mask_relpath).name) for row in rows}:
+                        blockers.append("NIST16 probe/GT names differ from the published subset")
+                    result["published_index"] = {"path": str(index.resolve()), "normalized_sha256": digest}
+            result["blockers"] = blockers
+            if not blockers:
+                result.update(status="verified", benchmark_ready=True, source_provenance_confirmed=True,
+                              image_root=str(args.image_root.resolve()), mask_root=str(args.mask_root.resolve()))
     return result
 
 
@@ -213,6 +240,9 @@ def main() -> int:
     external.add_argument("--reviewed-source", type=Path)
     external.add_argument("--reference-pairs", type=Path,
                           help="Reviewed release crosswalk: fake_relpath,original_relpath,mask_relpath")
+    external.add_argument("--published-index", type=Path, help="Pinned MVSS-Net NIST16.txt")
+    external.add_argument("--confirm-source-provenance", action="store_true",
+                          help="Confirm the reviewed source evidence including authorization, edition and GT semantics")
     external.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "casia":
@@ -221,10 +251,12 @@ def main() -> int:
         raise FileExistsError(args.output)
     if args.reference_pairs is not None and args.reviewed_manifest is None:
         parser.error("--reference-pairs requires --reviewed-manifest")
+    if args.confirm_source_provenance and args.reviewed_manifest is None:
+        parser.error("--confirm-source-provenance requires the reviewed manifest and evidence")
     data = scan_external(args)
     atomic_json(args.output, data)
     print(f"{data['status']}: {data['required_review']} ({args.output})")
-    return 2
+    return 0 if data["benchmark_ready"] else 2
 
 
 if __name__ == "__main__":

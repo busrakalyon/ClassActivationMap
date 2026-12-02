@@ -10,6 +10,7 @@ from edge_finer_research.reporting.experiment_summary import (
 )
 from edge_finer_research.reporting.provenance import atomic_json, atomic_text, report_lock
 from edge_finer_research.reporting.render import render_run, render_summary
+from edge_finer_research.reporting.benchmark_matrix import build_matrix, render_matrix
 
 
 def main() -> int:
@@ -25,6 +26,7 @@ def main() -> int:
     parser.add_argument("--started-at")
     parser.add_argument("--resume-used", action="store_true")
     parser.add_argument("--prior-completed", action="store_true")
+    parser.add_argument("--benchmark", action="store_true", help="Include the seven-edition, six-method matrix")
     args = parser.parse_args()
     if bool(args.attempt_dir) != bool(args.outcome) or (args.attempt_dir and not args.run_dir):
         parser.error("Recording an attempt requires --run-dir, --attempt-dir and --outcome")
@@ -69,8 +71,18 @@ def main() -> int:
             run["report_path"] = str(directory / "experiment_summary.json")
             atomic_json(directory / "experiment_summary.json", run)
             atomic_text(directory / "experiment_summary.md", render_run(run))
+        benchmark = args.benchmark or (central / "full_benchmark_progress.json").is_file() or any(
+            run["identity"]["experiment_id"] in {"4", "5"} for run in summary["runs"]
+        )
+        report_tail = ""
+        if benchmark:
+            matrix = build_matrix(results, summary["runs"], summary["report_repository"]["commit"])
+            summary["full_benchmark"] = matrix
+            atomic_json(central / "full_benchmark.json", matrix)
+            atomic_text(central / "full_benchmark.md", render_matrix(matrix))
+            report_tail = "\n[Altı yöntem ve yedi benchmark tablosu](full_benchmark.md)\n"
         atomic_json(central / "experiment_summary.json", summary)
-        atomic_text(central / "experiment_summary.md", render_summary(summary))
+        atomic_text(central / "experiment_summary.md", render_summary(summary) + report_tail)
     print(f"Deney özeti: {central / 'experiment_summary.md'}")
     if args.outcome == "failed":
         return 0

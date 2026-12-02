@@ -1,0 +1,24 @@
+[common]
+gamma = 0.6
+target_class = 1
+reference_class = 0
+target_layer = "backbone.features.2"
+epsilon = 1e-8
+gate = 0.5
+
+[sg_cecam]
+sobel_weight = 0.25
+sobel_percentile = 99
+percentile_interpolation = "linear"
+
+[gda_cecam]
+beta_channel = 0.25
+beta_spatial = 0.25
+
+[gda_channel_only]
+beta_channel = 0.25
+beta_spatial = 0.0
+
+[gda_spatial_only]
+beta_channel = 0.0
+beta_spatial = 0.25

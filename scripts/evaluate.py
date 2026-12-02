@@ -34,6 +34,8 @@ def main() -> None:
                         help="valid_fake evaluates only fake rows with a reviewed mask in the manifest")
     parser.add_argument("--report-provenance", action="store_true",
                         help="Record the hashes of evaluation inputs in a separate sidecar")
+    parser.add_argument("--strict-benchmark", action="store_true",
+                        help="Never synthesize missing fake GT; represent undefined metrics as null")
     args = parser.parse_args()
     if args.report_provenance and any((args.output_dir / filename).exists()
                                       for filename in ("metrics.json", "per_image.csv", "evaluation_provenance.json")):
@@ -43,7 +45,7 @@ def main() -> None:
     if not rows:
         raise RuntimeError(f"No manifest rows for split={args.split}")
     measured_image = None
-    if not args.skip_image_metrics:
+    if not args.skip_image_metrics or (args.strict_benchmark and args.image_predictions is not None):
         if args.image_predictions is None:
             raise ValueError("--image-predictions is required unless --skip-image-metrics is used")
         with args.image_predictions.open("r", newline="", encoding="utf-8") as handle:
@@ -52,11 +54,15 @@ def main() -> None:
             raise RuntimeError(
                 "Image prediction IDs do not exactly match the selected manifest split"
             )
-        measured_image = image_metrics(
+        diagnostic_image = image_metrics(
             [int(row["label"]) for row in image_rows],
             [int(row["predicted_label"]) for row in image_rows],
             [float(row["fake_score"]) for row in image_rows],
         )
+        if not args.skip_image_metrics and (not args.strict_benchmark or {row.label for row in rows} == {0, 1}):
+            measured_image = diagnostic_image
+    else:
+        diagnostic_image = None
     per_image: list[dict[str, object]] = []
     ground_truth_hashes: dict[str, str | None] = {}
     for row in rows:
@@ -78,6 +84,8 @@ def main() -> None:
                 with Image.open(mask_path) as source:
                     ground_truth = np.asarray(source.convert("L")) > 0
         else:
+            if args.strict_benchmark and row.label == 1:
+                raise ValueError(f"Missing reviewed GT for {row.sample_id}")
             ground_truth = np.zeros((row.height, row.width), dtype=bool)
             if args.report_provenance:
                 ground_truth_hashes[row.sample_id] = None
@@ -95,8 +103,10 @@ def main() -> None:
                 "fn": result.fn,
             }
         )
-    pixel_f1 = float(np.mean([row["pixel_f1"] for row in per_image]))
-    iou = float(np.mean([row["iou"] for row in per_image]))
+    if not per_image and not args.strict_benchmark:
+        raise ValueError("Pixel evaluation scope is empty")
+    pixel_f1 = float(np.mean([row["pixel_f1"] for row in per_image])) if per_image else None
+    iou = float(np.mean([row["iou"] for row in per_image])) if per_image else None
     report = {
         "metric_protocol": {
             "image_f1": (
@@ -115,7 +125,7 @@ def main() -> None:
         ),
         "pixel_f1": pixel_f1,
         "iou": iou,
-        "c_f1": combined_f1(measured_image.paper_f1, pixel_f1) if measured_image else None,
+        "c_f1": combined_f1(measured_image.paper_f1, pixel_f1) if measured_image and pixel_f1 is not None else None,
         "image_metrics_note": (
             "Skipped explicitly; a fake-only dataset cannot measure specificity, I-F1, or AUC."
             if measured_image is None
@@ -123,10 +133,18 @@ def main() -> None:
         ),
         "samples": len(per_image),
     }
+    if args.strict_benchmark:
+        report.update({
+            "image_samples": len(rows) if diagnostic_image else 0,
+            "sensitivity_diagnostic": diagnostic_image.sensitivity if diagnostic_image and any(row.label for row in rows) else None,
+            "specificity_diagnostic": diagnostic_image.specificity if diagnostic_image and any(not row.label for row in rows) else None,
+            "positive_class_f1_diagnostic": diagnostic_image.positive_class_f1 if diagnostic_image and any(row.label for row in rows) else None,
+            "pixel_metrics_note": "No eligible GT-labelled samples" if not per_image else None,
+        })
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / "metrics.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     with (args.output_dir / "per_image.csv").open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=per_image[0].keys())
+        writer = csv.DictWriter(handle, fieldnames=("sample_id", "pixel_f1", "iou", "tp", "tn", "fp", "fn"))
         writer.writeheader()
         writer.writerows(per_image)
     if args.report_provenance:
