@@ -5,15 +5,38 @@ import hashlib
 import json
 import platform
 import shutil
+from collections import Counter
 from pathlib import Path
 
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from edge_finer_research.config import load_toml
 from edge_finer_research.data.dataset import ManifestClassificationDataset, build_transforms
 from edge_finer_research.data.manifest import read_manifest, validate_manifest
 from edge_finer_research.models.training import build_model, seed_everything, train_experiment1
+
+
+def training_sampler(rows, *, balanced: bool, seed: int):
+    if not rows or any(row.split != "train" for row in rows):
+        raise ValueError("Sampling statistics must use only nonempty train rows")
+    counts = Counter(row.label for row in rows)
+    metadata = {
+        "method": "inverse_class_frequency" if balanced else "uniform_shuffle",
+        "train_class_counts": dict(sorted(counts.items())),
+        "replacement": balanced,
+        "num_samples_per_epoch": len(rows),
+        "sampler_seed": seed if balanced else None,
+        "validation": "natural_order_unweighted",
+    }
+    if not balanced:
+        return None, metadata
+    if set(counts) != {0, 1}:
+        raise ValueError("Balanced sampling requires both binary classes in train")
+    return WeightedRandomSampler(
+        [1.0 / counts[row.label] for row in rows],
+        num_samples=len(rows), replacement=True, generator=torch.Generator().manual_seed(seed),
+    ), metadata
 
 
 def main() -> None:
@@ -29,6 +52,8 @@ def main() -> None:
     )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--balanced-sampling", action="store_true",
+                        help="Sample train with replacement using inverse train class counts")
     args = parser.parse_args()
     config = load_toml(args.config)
     rows = read_manifest(args.manifest)
@@ -43,7 +68,9 @@ def main() -> None:
     validation_rows = [row for row in rows if row.split == "val"]
     if not train_rows or not validation_rows:
         raise RuntimeError("Both train and val rows are required")
-    seed_everything(int(config["experiment"]["seed"]))
+    seed = int(config["experiment"]["seed"])
+    seed_everything(seed)
+    sampler, sampling = training_sampler(train_rows, balanced=args.balanced_sampling, seed=seed)
     training = config["training"]
     common = {
         "batch_size": int(training["batch_size"]),
@@ -53,7 +80,8 @@ def main() -> None:
     train_loader = DataLoader(
         # Weak supervision: this dataset reads images and image-level labels only.
         ManifestClassificationDataset(train_rows, args.image_root, build_transforms(config, train=True)),
-        shuffle=True,
+        shuffle=sampler is None,
+        sampler=sampler,
         **common,
     )
     validation_loader = DataLoader(
@@ -87,7 +115,8 @@ def main() -> None:
         "gpu": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
         "manifest_sha256": manifest_digest,
         "mask_usage": "manifest_validation_only_not_classifier_target",
-        "seed": int(config["experiment"]["seed"]),
+        "seed": seed,
+        "sampling": sampling,
         "inference_policy": "label_free_scaled_cosine",
         "initialization": "torchvision_efficientnet_b0_imagenet1k_v1",
         "resume_checkpoint": None,

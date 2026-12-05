@@ -5,6 +5,7 @@ import csv
 import json
 from pathlib import Path
 from typing import Any
+import io
 
 import numpy as np
 
@@ -12,6 +13,7 @@ from edge_finer_research.cams.streaming_fusion import write_json_atomic, write_n
 from edge_finer_research.data.manifest import read_manifest
 from edge_finer_research.proposals.mcg import MCGNpzProposalProvider
 from edge_finer_research.proposals.sop import NpzProposalProvider, select_object_proposal
+from edge_finer_research.reporting.provenance import atomic_text
 
 
 def parse_args() -> argparse.Namespace:
@@ -31,6 +33,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--kernel-size", type=int, default=3)
     parser.add_argument("--iterations", type=int, default=1)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--recover-interrupted", action="store_true",
+                        help="Recover the write window of a provenance-bound benchmark")
     return parser.parse_args()
 
 
@@ -75,6 +79,7 @@ def main() -> None:
     )
 
     selection_rows: list[dict[str, Any]] = []
+    recover = args.recover_interrupted and args.resume and not completed_path.exists()
     for row in rows:
         cam_path = args.fused_cam_dir / f"{row.sample_id}.npy"
         if not cam_path.is_file():
@@ -93,9 +98,11 @@ def main() -> None:
         if mask_path.exists() or result_path.exists():
             if not args.resume:
                 raise FileExistsError(mask_path if mask_path.exists() else result_path)
-            item = read_completed_result(mask_path, result_path, cam.shape)
-            selection_rows.append(item)
-            continue
+            # Masks precede receipts in the atomic write order. Only repair that window.
+            if not (recover and mask_path.is_file() and not result_path.exists()):
+                item = read_completed_result(mask_path, result_path, cam.shape)
+                selection_rows.append(item)
+                continue
 
         if args.proposal_format == "mcg_hwk":
             proposal_metadata_path = args.proposal_metadata_dir / f"{row.sample_id}.json"
@@ -153,16 +160,21 @@ def main() -> None:
     if completed_path.exists() or index_path.exists():
         if not args.resume:
             raise FileExistsError(completed_path if completed_path.exists() else index_path)
-        if not completed_path.is_file() or not index_path.is_file():
+        if not index_path.is_file() or not (completed_path.is_file() or recover):
             raise RuntimeError("Partial SOP completion metadata exists")
-        print(completed_path.read_text(encoding="utf-8"))
-        return
+        if completed_path.is_file():
+            print(completed_path.read_text(encoding="utf-8"))
+            return
 
-    with index_path.open("x", newline="", encoding="utf-8") as handle:
+    with io.StringIO(newline="") as handle:
         fields = [key for key in selection_rows[0] if key != "all_scores"]
         writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(selection_rows)
+        index_text = handle.getvalue()
+    if index_path.exists() and index_path.read_bytes() != index_text.encode("utf-8"):
+        raise ValueError("Interrupted SOP index differs from the verified selections")
+    atomic_text(index_path, index_text)
     summary = {
         "status": "completed",
         "samples": len(rows),

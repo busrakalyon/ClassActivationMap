@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 
 from edge_finer_research.config import load_toml
@@ -52,6 +53,15 @@ class Inputs:
     audit: Path | None
 
 
+def shared_results(args):
+    return getattr(args, "shared_results_root", None) or args.results_root
+
+
+def cache_paths(args, tag):
+    root = shared_results(args) / "06_shared_sop/mcg_reconstructed"
+    return root / tag, root / "metadata" / tag
+
+
 def paths_for(args):
     dataset = args.dataset
     split = DATASETS[dataset][1]
@@ -59,7 +69,7 @@ def paths_for(args):
     audit = args.audit
     if dataset in CASIA_TAGS:
         if audit is None:
-            found = sorted((args.results_root / "00_metadata/benchmark_audit").glob(f"**/{dataset}.json"))
+            found = sorted((shared_results(args) / "00_metadata/benchmark_audit").glob(f"**/{dataset}.json"))
             candidates = [path for path in found if read_json(path).get("status") == "verified"
                           and read_json(path).get("mask_preprocessing")]
             if not candidates:
@@ -95,7 +105,14 @@ def paths_for(args):
         if (not evidence.get("file_audit_passed") or sha256_file(manifest) != evidence["sha256"]
                 or sha256_file(Path(evidence["source_document"])) != evidence["source_document_sha256"]):
             raise ValueError("External benchmark manifest/source review changed")
+        if dataset == "columbia_full":
+            require_fields(receipt, {"official_columbia_directory_counts": {"4cam_auth": 183, "4cam_splc": 180}},
+                           str(audit))
         cache_tag, scope = dataset, "fake"
+        if dataset == "columbia_full":
+            cache_tag = os.environ.get("COLUMBIA_MCG_CACHE_TAG", cache_tag)
+            if not re.fullmatch(r"columbia[a-zA-Z0-9_-]*", cache_tag, re.IGNORECASE):
+                raise ValueError("COLUMBIA_MCG_CACHE_TAG must name a Columbia cache edition directory")
     elif dataset == "casia_v2_val":
         manifest = REPO / "manifests/casia_v2.csv"
         image_root = Path(os.environ.get("CASIA_V2_ROOT", base / "datasets/CASIA2_corrected/casia"))
@@ -105,7 +122,7 @@ def paths_for(args):
         manifest = REPO / "manifests/coverage_hifi_test.csv"
         image_root = Path(os.environ.get("COVERAGE_ROOT", base / "datasets/HiFi_IFDL/data/Coverage"))
         mask_root = Path(os.environ.get("COVERAGE_MASK_ROOT", base / "derived_masks/coverage_hifi_png"))
-        audit = args.results_root / "00_metadata/datasets/coverage_hifi_test_build.json"
+        audit = audit or shared_results(args) / "00_metadata/datasets/coverage_hifi_test_build.json"
         require_fields(read_json(audit), {"manifest_sha256": sha256_file(manifest), "selected_role": "forged",
                                         "mask_override_count": 27, "documented_auxiliary_size_exceptions": 2}, str(audit))
         if args.coverage_review_sha256 and args.coverage_review_sha256 != sha256_file(audit):
@@ -114,7 +131,18 @@ def paths_for(args):
     return manifest.resolve(), image_root.resolve(), mask_root.resolve(), split, scope, cache_tag, audit
 
 
-def validate_rows(rows, image_root: Path, mask_root: Path, scope: str, exclusions: set[str]) -> dict:
+def inspect_nonzero_mask(path: Path, size: tuple[int, int]) -> str:
+    """Match evaluate.py for the CASIAv2 edition, without rewriting the masks."""
+    with Image.open(path) as image:
+        if image.size != size:
+            raise ValueError("GT dimensions differ from image")
+        foreground = np.asarray(image.convert("L")) > 0
+        if not foreground.any() or foreground.all():
+            raise ValueError("GT must have both foreground and background")
+    return sha256_file(path)
+
+
+def validate_rows(rows, image_root: Path, mask_root: Path, scope: str, exclusions: set[str], *, dataset=None) -> dict:
     identities, images = {}, set()
     for row in rows:
         try:
@@ -122,6 +150,12 @@ def validate_rows(rows, image_root: Path, mask_root: Path, scope: str, exclusion
             if not sid or sid in {".", ".."} or any(char in sid for char in "/\\") or sid in identities:
                 raise ValueError("Duplicate or unsafe sample ID")
             path = under(image_root, row.image_relpath)
+            if dataset == "columbia_full":
+                group = "4cam_splc" if row.label == 1 else "4cam_auth"
+                if (group not in path.relative_to(image_root).parts or path.suffix.lower() not in {".tiff", ".tif", ".bmp"}
+                        or "_edgemask" in path.stem.lower()
+                        or "_edgemask" in Path(row.mask_relpath).stem.lower()):
+                    raise ValueError("Expected an original Columbia image for this label and reviewed region GT")
             if path in images:
                 raise ValueError("Duplicate image path")
             images.add(path)
@@ -135,7 +169,8 @@ def validate_rows(rows, image_root: Path, mask_root: Path, scope: str, exclusion
             mask_sha = None
             if row.label == 1:
                 if row.mask_relpath:
-                    mask_sha = inspect_mask(under(mask_root, row.mask_relpath), (row.width, row.height))
+                    inspect = inspect_nonzero_mask if dataset == "casia_v2_val" else inspect_mask
+                    mask_sha = inspect(under(mask_root, row.mask_relpath), (row.width, row.height))
                     if row.mask_sha256 and row.mask_sha256 != mask_sha:
                         raise ValueError("GT hash differs")
                 elif scope != "valid_fake" or Path(row.image_relpath).name not in exclusions:
@@ -146,20 +181,24 @@ def validate_rows(rows, image_root: Path, mask_root: Path, scope: str, exclusion
     return identities
 
 
-def preflight(args, *, pilot_ids=None) -> Inputs:
-    dataset = args.dataset
-    manifest, image_root, mask_root, split, scope, cache_tag, audit = paths_for(args)
+def benchmark_rows(args, manifest, image_root, mask_root, split, scope, audit, *, pilot_ids=None):
     rows = [row for row in read_manifest(manifest) if row.split == split]
-    expected = BENCHMARKS[dataset]
+    expected = BENCHMARKS[args.dataset]
     if tuple(sum(row.label == label for row in rows) for label in (0, 1)) != expected or len(rows) != sum(expected):
-        raise ValueError(f"{dataset}: manifest class census differs from {expected}")
+        raise ValueError(f"{args.dataset}: manifest class census differs from {expected}")
     selected = rows if pilot_ids is None else [row for row in rows if row.sample_id in pilot_ids]
     if pilot_ids is not None and (len(selected) != len(pilot_ids) or not selected):
         raise ValueError("Unknown or empty pilot sample selection")
     exclusions = {item["image"] for item in read_json(audit).get("pixel_exclusions", [])} if scope == "valid_fake" else set()
-    identities = validate_rows(selected, image_root, mask_root, scope, exclusions)
-    cache = args.results_root / "06_shared_sop/mcg_reconstructed"
-    mcg = verify_cache(selected, image_root, cache / cache_tag, cache / "metadata" / cache_tag, args.mcg_root)
+    return rows, selected, validate_rows(selected, image_root, mask_root, scope, exclusions, dataset=args.dataset)
+
+
+def preflight(args, *, pilot_ids=None) -> Inputs:
+    dataset = args.dataset
+    manifest, image_root, mask_root, split, scope, cache_tag, audit = paths_for(args)
+    rows, selected, identities = benchmark_rows(args, manifest, image_root, mask_root, split, scope, audit, pilot_ids=pilot_ids)
+    proposals, proposal_metadata = cache_paths(args, cache_tag)
+    mcg = verify_cache(selected, image_root, proposals, proposal_metadata, args.mcg_root)
     mcg["verified_subset"] = pilot_ids is not None
     baseline = args.results_root / "04_fusion/contrastive_edgecam" / dataset
     metadata = read_json(baseline / "run_metadata.json")

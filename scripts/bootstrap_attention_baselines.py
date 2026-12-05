@@ -6,13 +6,14 @@ import hashlib
 import subprocess
 from pathlib import Path
 
-from attention_inputs import BENCHMARKS, REPO, paths_for, validate_rows
+from attention_inputs import BENCHMARKS, REPO, SOP_EQ, SOP_SETTINGS, benchmark_rows, cache_paths, paths_for
 from attention_metrics import check_evaluation
 from attention_selection import save_checked_json
 from finer_cam_inputs import read_predictions, verify_cache
 from hybrid_inputs import map_inputs, read_json, require_fields
 from run_attention_benchmark import BASE_CONFIG, FINER_CONFIG, stage_directory
-from run_casia_benchmark import run_python, stage_output
+from benchmark_cam_cache import method_source_hash
+from run_casia_benchmark import run_python, stage_output, verify_pixel_parity
 from run_hybrid_fusion import run_average
 from stream_finer_cam_fusion import apply_profile, checkpoint_hashes, run_stream
 
@@ -20,9 +21,9 @@ from edge_finer_research.cams.contrastive_edgecam import ContrastiveEdgeCAM
 from edge_finer_research.cams.streaming_fusion import discover_epoch_checkpoints
 from edge_finer_research.config import load_toml
 from edge_finer_research.data.dataset import build_transforms
-from edge_finer_research.data.manifest import read_manifest, sha256_file
+from edge_finer_research.data.manifest import sha256_file
 from edge_finer_research.reporting.experiment_summary import git_information
-from edge_finer_research.reporting.provenance import report_lock
+from edge_finer_research.reporting.provenance import fingerprint, report_lock
 
 METHODS = {
     "paper_edgecam": "02_edgecam", "paper_finer_cam_gradcam_single_reference": "03_finer_cam",
@@ -30,21 +31,31 @@ METHODS = {
 }
 
 
+def casia_reuse(output, dataset, resume):
+    if dataset != "casia_v1plus_benchmark":
+        return None
+    source = output.with_name("casia_v1_benchmark")
+    if resume:
+        previous = read_json(output / ".streaming_state/run_contract.json").get("benchmark", {}).get("cache_source")
+        if previous and Path(previous) != source:
+            raise ValueError("CASIAv1plus may only reuse the local model's CASIAv1 stage")
+        return source if previous else None
+    if (source / "completed.json").is_file() and (source / ".streaming_state/benchmark_cache.json").is_file():
+        return source
+    return None
+
+
 def run_baselines(args):
     manifest, image_root, mask_root, split, pixel_scope, tag, _audit = paths_for(args)
-    rows = [row for row in read_manifest(manifest) if row.split == split]
-    authentic, fake = BENCHMARKS[args.dataset]
-    if len(rows) != authentic + fake or tuple(sum(row.label == label for row in rows) for label in (0, 1)) != (authentic, fake):
-        raise ValueError("Baseline bootstrap manifest population differs from benchmark")
-    validate_rows(rows, image_root, mask_root, pixel_scope, set())
+    isolated = getattr(args, "isolated", False)
+    rows, _, identities = benchmark_rows(args, manifest, image_root, mask_root, split, pixel_scope, _audit)
     coverage_edge = args.results_root / "02_edgecam" / args.dataset
-    if args.dataset == "coverage_hifi_test" and not (stage_directory(coverage_edge, "evaluation") / "metrics.json").is_file():
+    if not isolated and args.dataset == "coverage_hifi_test" and not (stage_directory(coverage_edge, "evaluation") / "metrics.json").is_file():
         if args.results_root != REPO / "results" or not args.coverage_review_sha256:
             raise FileNotFoundError("Supply the reviewed COVERAGE build SHA256 per RUNBOOK §13")
         subprocess.run(["bash", "scripts/run_coverage_baseline.sh", "--reviewed-build-sha256",
                         args.coverage_review_sha256], cwd=REPO, check=True)
-    cache_root = args.results_root / "06_shared_sop/mcg_reconstructed"
-    proposals, proposal_metadata = cache_root / tag, cache_root / "metadata" / tag
+    proposals, proposal_metadata = cache_paths(args, tag)
     if args.prepare_mcg:
         run_python("generate_mcg_proposals.py", "--manifest", manifest, "--split", split, "--image-root", image_root,
                    "--output-dir", proposals, "--metadata-dir", proposal_metadata, "--mcg-root", args.mcg_root,
@@ -53,7 +64,7 @@ def run_baselines(args):
     shared, finer = load_toml(BASE_CONFIG), load_toml(FINER_CONFIG)
     total = shared["training"]["epochs"]
     checkpoints = discover_epoch_checkpoints(args.checkpoint_dir, expected_epochs=total)
-    checkpoint_sha = checkpoint_hashes(checkpoints)
+    checkpoint_sha = getattr(args, "checkpoint_sha", None) or checkpoint_hashes(checkpoints)
     val_metadata = args.results_root / "02_edgecam/casia_v2_val/run_metadata.json"
     if val_metadata.is_file():
         require_fields(read_json(val_metadata), {"checkpoint_sha256": checkpoint_sha}, "CASIAv2 validation checkpoint set")
@@ -75,6 +86,16 @@ def run_baselines(args):
     }
     if _audit is not None:
         shared_contract["source_audit"] = {"path": str(_audit), "sha256": sha256_file(_audit)}
+    if isolated:
+        save_checked_json(args.results_root / "00_metadata/baseline_bootstrap" / f"{args.dataset}.json", {
+            **{key: value for key, value in shared_contract.items() if key != "code_commit"},
+            "source_config_sha256": {name: sha256_file(REPO / "configs" / name) for name in (
+                "experiment2_finer_cam.toml", "experiment3_fusion.toml",
+            )},
+            "image_gt_sha256": fingerprint(identities), "mask_root": str(mask_root),
+            "pixel_scope": pixel_scope, "checkpoint_paths": [str(path) for path in checkpoints],
+            "cam_source_sha256": method_source_hash(),
+        })
     profile = None
     root = {provider: args.results_root / path / args.dataset for provider, path in METHODS.items()}
     baseline = root["paper_edgecam"]
@@ -92,15 +113,21 @@ def run_baselines(args):
             check_evaluation(directory, output, stage_directory(output, ""), manifest, rows, split)
         if not (output / "completed.json").is_file():
             resume = (output / ".streaming_state/run_contract.json").is_file()
+            is_casia = args.dataset in {"casia_v1_benchmark", "casia_v1plus_benchmark"}
+            reuse = casia_reuse(output, args.dataset, resume) if is_casia and method != "map_average" else None
             if method == "paper_edgecam":
                 previous = read_json(output / ".streaming_state/run_contract.json") if resume else {}
                 threshold = str(previous.get("final_threshold", 0.5 if split == "val" else 0.05))
                 cmd = ["--num-workers", previous.get("num_workers", 0)]
                 if previous.get("metadata_output"):
                     cmd += ["--metadata-output", previous["metadata_output"]]
+                if is_casia:
+                    cmd += ["--benchmark-audit", _audit]
+                    if reuse:
+                        cmd += ["--reuse-from", reuse]
                 run_python("stream_edgecam_fusion.py", *common, "--image-root", image_root, "--config", BASE_CONFIG,
                            "--output-dir", output, "--checkpoint-dir", args.checkpoint_dir, "--threshold", threshold,
-                           *cmd, *(["--resume"] if resume else []))
+                           *cmd, *(["--deterministic"] if isolated else []), *(["--resume"] if resume else []))
             else:
                 edge_data = read_json(baseline / "run_metadata.json")
                 contract = {**shared_contract, "cam_provider": method, "final_threshold": edge_data["final_threshold"]}
@@ -108,9 +135,12 @@ def run_baselines(args):
                 counts = {row.sample_id: read_json(baseline / f"{row.sample_id}.json")["valid_epochs"] for row in rows}
                 parameters = {key: finer["finer_cam"][key] for key in ("gamma", "target_class", "reference_class", "target_layer")}
                 options = argparse.Namespace(output_dir=output, image_root=image_root, resume=resume,
-                                             edgecam_dir=baseline, finer_cam_dir=root["paper_finer_cam_gradcam_single_reference"])
+                                             edgecam_dir=baseline, finer_cam_dir=root["paper_finer_cam_gradcam_single_reference"],
+                                             benchmark_audit=_audit if is_casia else None, reuse_from=reuse)
                 hybrid_config = REPO / "configs/experiment3_fusion.toml"
                 if method == "map_average":
+                    if is_casia:
+                        contract["benchmark"] = {"audit_path": str(_audit), "audit_sha256": sha256_file(_audit)}
                     maps = map_inputs(baseline, options.finer_cam_dir, rows, predictions, counts, image_root,
                                       total=total, image_size=contract["image_size"])
                     contract.update(config_path=str(hybrid_config), config_sha256=sha256_file(hybrid_config),
@@ -136,19 +166,40 @@ def run_baselines(args):
         if not (sop / "completed.json").is_file():
             run_python("apply_sop.py", *common, "--fused-cam-dir", output, "--proposal-dir", proposals,
                        "--proposal-metadata-dir", proposal_metadata, "--proposal-format", "mcg_hwk", "--output-dir", sop,
+                       *(["--recover-interrupted"] if isolated else []),
                        *(["--resume"] if sop.exists() else []))
+        if isolated:
+            require_fields(read_json(sop / "completed.json"), {
+                **SOP_SETTINGS, "status": "completed", "samples": len(rows), "split": split,
+                "scoring": SOP_EQ, "proposal_metadata_dir": str(proposal_metadata.resolve()),
+            }, str(sop))
         if not directory.exists():
             stage_output(directory, "metrics.json", False, "evaluate.py", *common, "--mask-root", mask_root,
                          "--prediction-dir", sop, "--image-predictions", output / "image_predictions.csv",
                          "--pixel-scope", pixel_scope, "--prediction-suffix", "__post_sop.npy",
                          "--strict-benchmark", "--report-provenance", log=output / "benchmark_bootstrap.log")
-        check_evaluation(directory, output, sop, manifest, rows, split)
+        _measured, settings, gt, binding, pixels = check_evaluation(directory, output, sop, manifest, rows, split)
+        if isolated:
+            expected = {sid: item["gt_sha256"] for sid, item in identities.items() if item["gt_sha256"] is not None}
+            if (binding != "hash_bound" or settings.get("pixel_scope") != pixel_scope
+                    or pixels.keys() != expected.keys() or gt != fingerprint(expected)):
+                raise ValueError(f"Evaluation isn't bound to the audited GT: {directory}")
+            if args.dataset == "casia_v1plus_benchmark":
+                source_eval = stage_directory(output.with_name("casia_v1_benchmark"), "evaluation")
+                if (source_eval / "evaluation_provenance.json").is_file():
+                    parity = verify_pixel_parity(source_eval, directory)
+                    save_checked_json(directory / "casia_pixel_parity.json", parity)
+                    if not parity["passed"]:
+                        raise ValueError("Audited CASIAv1 and CASIAv1plus pixel evaluations disagree")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", choices=tuple(BENCHMARKS), required=True)
     parser.add_argument("--results-root", type=Path, default=REPO / "results")
+    parser.add_argument("--shared-results-root", type=Path)
+    parser.add_argument("--isolated", action="store_true",
+                        help="Use the generic bootstrap, never dispatch a legacy fixed-output runner")
     parser.add_argument("--checkpoint-dir", type=Path)
     parser.add_argument("--mcg-root", type=Path, default=Path.home() / "edgecam_tools/mcg/pre-trained")
     parser.add_argument("--matlab-bin", type=Path, default=Path.home() / "edgecam_tools/MATLAB/bin/matlab")
@@ -157,9 +208,14 @@ def main():
     parser.add_argument("--prepare-mcg", action="store_true")
     args = parser.parse_args()
     args.results_root = args.results_root.resolve()
+    if args.shared_results_root:
+        args.shared_results_root = args.shared_results_root.resolve()
+    if args.isolated and (args.shared_results_root is None or args.results_root == args.shared_results_root
+                          or args.results_root == REPO / "results" or args.checkpoint_dir is None):
+        parser.error("--isolated requires distinct output and shared results roots and an explicit checkpoint directory")
     args.checkpoint_dir = (args.checkpoint_dir or args.results_root / "01_shared_training/checkpoints").resolve()
     args.mcg_root = args.mcg_root.resolve()
-    if args.dataset in {"casia_v1_benchmark", "casia_v1plus_benchmark"}:
+    if not args.isolated and args.dataset in {"casia_v1_benchmark", "casia_v1plus_benchmark"}:
         if args.results_root != REPO / "results":
             parser.error("The existing CASIA benchmark runner uses the repository results directory")
         *_, audit = paths_for(args)

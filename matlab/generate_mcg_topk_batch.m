@@ -26,6 +26,11 @@ for item_index = 1:numel(items)
 
     try
         image = imread(char(item.image_path));
+        input_class = class(image);
+        if isa(image, 'uint16')
+            % MCG needs uint8; scale the full uint16 range, with no spatial change.
+            image = im2uint8(image);
+        end
         if strcmp(char(job.mode), 'accurate') && size(image, 1) * size(image, 2) > 2.5e6
             error('EdgeCAM:MCGAccurateSizeLimit', ...
                 ['Official im2mcg silently forces fast mode above 2.5 megapixels; ' ...
@@ -60,6 +65,8 @@ for item_index = 1:numel(items)
         metadata.saved_top_k = top_k;
         metadata.mcg_mode = char(job.mode);
         metadata.matlab_version = version;
+        metadata.input_class = input_class;
+        metadata.mcg_input_class = class(image);
         metadata.mcg_root = char(job.mcg_root);
         write_json(fullfile(output_dir, 'metadata.json'), metadata);
         write_json(completed_path, struct('status', 'completed'));

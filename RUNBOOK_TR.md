@@ -1492,3 +1492,125 @@ P-F1/IoU geçerli GT’li sahtelerde görüntü başına makro ortalamadır.
 I-F1, duyarlılık ve özgüllüğün harmonik ortalamasıdır. C-F1, I-F1 ve
 P-F1’in harmonik ortalamasıdır. NIST16 fake-only kapsamda image AUC,
 I-F1, özgüllük ve C-F1 null olur.
+
+## 19. Dengeli örnekleme ve ayrı benchmark
+
+`train_edgecam_classifier.py --balanced-sampling` yalnızca train
+etiketlerinden örnek ağırlığı `1 / sınıf_frekansı` hesaplar. Sampler,
+deney seed'iyle başlayan ayrı bir RNG, replacement ve epoch başına
+`len(train)` çekiliş kullanır. Val doğal dağılımda, sıralı ve
+ağırlıksızdır. Seçenek yoksa eski shuffle kullanılır. Eğitimde
+`run_metadata.json:sampling` kaydedilir. **Mevcut 100 checkpoint ile
+benchmark çalıştırırken eğitim komutunu kullanmayın.**
+
+### 19.1 Ubuntu: önce envanter, sonra benchmark
+
+```bash
+cd "$HOME/Desktop/ClassActivationMap"
+git pull --ff-only
+source .venv/bin/activate
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+export CASIA_V2_ROOT="$HOME/edgecam_data/datasets/CASIA2_corrected/casia"
+export CASIA_V2_MASK_ROOT="$CASIA_V2_ROOT/Gt"
+export MCG_ROOT="$HOME/edgecam_tools/mcg/pre-trained"
+COL_AUDIT="$HOME/edgecam_data/columbia_hifi_eval.C3Jt2A/audit.json"
+BALANCED="results/02_balanced_benchmark"
+
+python scripts/run_balanced_benchmark.py --verify-only --columbia-audit "$COL_AUDIT"
+cat "$BALANCED/00_metadata/balanced_inventory.json"
+```
+
+`--verify-only` model inference, MATLAB veya SOP başlatmaz. Eksik cache,
+veri, doğrulanmış audit veya checkpoint'i aşama bazında gösterir.
+Bazı veri kümeleri engelliyse çıkış kodu 1 normaldir; diğerlerinin
+hazır olup olmadığı envanterde ayrı yazılır. CASIAv1 ve CASIAv1plus için
+§17 audit dizininden onaylı 0369 kaydı, COVERAGE için mevcut `forged`
+build kaydı kullanılır. Özel audit seçimleri için
+`--audit casia_v1_benchmark=/tam/yol/casia_v1_benchmark.json` gibi bir
+argüman ekleyin; aynı seçenek IMD2020 ve NIST16 onay kayıtları için de
+kullanılır.
+
+Columbia audit'i, resmî 183 authentic / 180 spliced dağıtımını ve
+gözden geçirilmiş HiFi bölge maskelerini bağlayan §17.4 audit şemasında
+olmalıdır. Eski `audit.json` yalnız bir ön inceleme kaydıysa, kayıtlı
+özgün görüntü kökünü, HiFi maske kökünü ve hash'li incelenmiş manifesti
+kullanarak **yeni bir doğrulama kaydı** yazın. Bu üç yol eski kayıttan
+doğrulanmadan komutu çalıştırmayın:
+
+```bash
+COL_VERIFIED="$HOME/edgecam_data/columbia_hifi_eval.C3Jt2A/verified_benchmark_audit.json"
+python scripts/audit_benchmarks.py external --dataset columbia_full \
+  --image-root "${COL_IMAGE_ROOT:?incelenmiş özgün Columbia görüntüleri}" \
+  --mask-root "${COL_MASK_ROOT:?incelenmiş HiFi bölge maskeleri}" \
+  --reviewed-manifest "${COL_MANIFEST:?incelenmiş hash içeren manifest}" \
+  --reviewed-source "$COL_AUDIT" --confirm-source-provenance --output "$COL_VERIFIED"
+# Sadece doğrulama başarılı olduysa:
+COL_AUDIT="$COL_VERIFIED"
+```
+
+```bash
+python scripts/run_balanced_benchmark.py --resume --prepare-mcg \
+  --columbia-audit "$COL_AUDIT"
+cat "$BALANCED/00_metadata/balanced_benchmark.md"
+```
+
+Bu komut CASIAv2 val'i önce işler. Ardından kayıtlı diğer kümelerde
+EdgeCAM, Finer-CAM, Map Average, Contrastive EdgeCAM, SG-CECAM ve
+GDA-CECAM çalışır. Yalnız seçili bir küme için ör.
+`--dataset coverage_hifi_test` eklenebilir; validation referansı yine
+önce doğrulanır. `--prepare-mcg` denetlenmiş ortak cache'te yalnız eksik
+adayları üretir. İstenmezse seçeneği kaldırın. MATLAB `uint16` TIFF
+girdisini tam aralık ölçeklemeyle, boyutu değiştirmeden `im2uint8` ile
+dönüştürür. Geçerli eski cache yeniden üretilmez. CASIAv2 val maskeleri
+`evaluate.py` ile aynı `L > 0` semantiğinde denetlenir; diğer
+benchmark'larda binary maske kuralı korunur.
+Columbia cache'i başka bir etiketle kaydedildiyse,
+`COLUMBIA_MCG_CACHE_TAG` ile ortak MCG kökü altındaki mevcut cache
+klasörünün adını verin. Her örnek için kimlik, görüntü hash'i, boyut
+ve 50 aday yeniden doğrulanır; eşleşme varsayılmaz.
+
+Aynı komut kesintiden sonra kullanılabilir. Değişen checkpoint, config,
+manifest, kaynak maske veya proposal kimliği eski çıktıyla sessizce
+birleşmez. Çıktılar ayrı kökte, loglar `00_metadata/balanced_logs/`
+altındadır; standart `experiment_summary.md/json` ve `full_benchmark.md/json`
+de üretilir. Karekök SOP bu branch'te yoktur; diğer SOP sürümleri onun
+yerine çalıştırılmaz.
+
+`balanced_benchmark.md/json` her modelin kayıtlı varsayılan kararı ile
+kendi CASIAv2 val skorlarında en yüksek I-F1'yi veren, eşitlikte daha
+özgül `fake_score >= eşik` kararını ayrı gösterir.
+`operating_points.json`, seçimi validation CSV ve checkpoint seti
+hash'lerine bağlar. Bu karar CAM epoch kapısını (0.5) veya SOP'yi
+**değiştirmez**. Eski metrikler karşılaştırma için salt okunur; eski
+checkpoint gerekmez. Arşivdeki Columbia EdgeCAM koşusu için opsiyonel
+`--legacy-columbia-edgecam /tam/yol/cam_dizini` kullanılabilir
+(kardeş `_sop` ve `_sop_evaluation` dizinleri varsa okunur).
+Hash'li GT, manifest veya piksel/yöntem protokolü uyuşmazsa piksel
+farkı verilmez. Verilen farklar dengeli − eski, [0,1] metrik ölçeğindedir.
+
+### 19.2 Eski checkpoint'leri denetimli kaldırma
+
+Bu adım ancak dengeli CASIAv2 val EdgeCAM tamamlandıktan ve eski
+checkpoint kullanan işler bittikten sonra Ubuntu'da uygulanır. Eski
+sonuçları okumak için checkpoint silmek gerekmez.
+
+```bash
+PLAN="$BALANCED/00_metadata/legacy_checkpoint_plan_$(date -u +%Y%m%dT%H%M%SZ).json"
+python scripts/retire_legacy_checkpoints.py --plan "$PLAN"
+cat "$PLAN"
+```
+
+Plan yalnız eski `results/01_shared_training/checkpoints` içindeki
+sayısal epoch dosyalarını ve varsa `best_validation_f1.pt` dosyasını
+listeler; hiçbir dosyayı silmez. Dosya adlarını, toplam baytı ve her
+SHA-256 özetini inceleyin. **Kalıcı silmeyi gerçekten istiyorsanız**
+plan çıktısındaki `plan_file_sha256` değerini girin:
+
+```bash
+read -r -p 'İncelenen plan_file_sha256: ' LEGACY_PLAN_SHA256
+python scripts/retire_legacy_checkpoints.py --apply "$PLAN" --confirm-sha256 "$LEGACY_PLAN_SHA256"
+```
+
+Uygulama dengeli 1–100 serisini, validation checkpoint referansını ve
+eski dosyaların değişmediğini tekrar doğrular. Makbuz `00_metadata/`
+altına yazılır. Hiçbir dizin, veri seti, CAM, SOP, MCG veya metrik silinmez.

@@ -124,6 +124,7 @@ def metadata_payload(
         "mcg_source_path": str(mcg_root.resolve()),
         "mcg_source_commit": mcg_commit,
         "matlab_version": str(matlab_metadata["matlab_version"]),
+        **{key: matlab_metadata[key] for key in ("input_class", "mcg_input_class") if key in matlab_metadata},
         "proposal_masks_path": str(sample.cache_path.resolve()),
         "npz_layout": "H,W,K",
         "npz_mask_dtype": "uint8_binary",

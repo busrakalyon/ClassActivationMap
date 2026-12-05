@@ -54,6 +54,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--deterministic", action="store_true")
     add_cache_args(parser)
     return parser.parse_args()
 
@@ -210,9 +211,9 @@ def main() -> None:
     expected_epochs = int(config["training"]["epochs"])
     checkpoints = resolve_checkpoints(args, expected_epochs=expected_epochs)
     device = torch.device(args.device)
-    if args.benchmark_audit:
+    if args.benchmark_audit or args.deterministic:
         if os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8") != ":4096:8":
-            raise RuntimeError("CASIA benchmark requires CUBLAS_WORKSPACE_CONFIG=:4096:8")
+            raise RuntimeError("Deterministic benchmark requires CUBLAS_WORKSPACE_CONFIG=:4096:8")
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
         torch.use_deterministic_algorithms(True)

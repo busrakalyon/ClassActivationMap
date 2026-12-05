@@ -351,6 +351,7 @@ def parse_args():
     parser.add_argument("--dataset", choices=tuple(BENCHMARKS), required=True)
     parser.add_argument("--method", choices=("all", *PRIMARY, *ABLATIONS), default="all")
     parser.add_argument("--results-root", type=Path, default=REPO / "results")
+    parser.add_argument("--shared-results-root", type=Path, help="Read shared audit and MCG artifacts from this results tree")
     parser.add_argument("--checkpoint-dir", type=Path)
     parser.add_argument("--mcg-root", type=Path, default=Path(os.environ.get("MCG_ROOT", Path.home() / "edgecam_tools/mcg/pre-trained")))
     parser.add_argument("--audit", type=Path)
@@ -365,6 +366,8 @@ def parse_args():
     if args.pilot and (not re.fullmatch(r"[A-Za-z0-9_-]+", args.pilot) or args.pilot_per_class < 1):
         parser.error("Provide a safe pilot ID and positive per-class count")
     args.results_root = args.results_root.resolve()
+    if args.shared_results_root:
+        args.shared_results_root = args.shared_results_root.resolve()
     args.checkpoint_dir = (args.checkpoint_dir or args.results_root / "01_shared_training/checkpoints").resolve()
     args.mcg_root = args.mcg_root.resolve()
     args.audit = args.audit.resolve() if args.audit else None
