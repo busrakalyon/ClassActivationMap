@@ -1703,3 +1703,25 @@ kaydedilir; kesinti CAM süresinin bir bölümünü kayıtsız bırakabilir.
 SOP tekrarı eski ve yeni maskeler ile piksel sayılarını doğrular.
 `comparison.json` ve `paired_pixel_f1.csv` eşleştirilmiş farkları içerir.
 COVERAGE daha önce incelenmiş bir test kümesidir; kör test değildir.
+
+### 20.4 Eğitim yapmadan Columbia (363 / 180)
+
+```bash
+cd "$HOME/Desktop/ClassActivationMap"
+source .venv/bin/activate
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+python scripts/run_danet_edgecam.py verify-only --dataset columbia_full &&
+python scripts/run_danet_edgecam.py columbia --device cuda:0 &&
+cat results/08_danet_columbia/comparison.md
+```
+
+Varsayılanlar: dengeli benchmark'ın kaydettiği Columbia + HiFi audit'i,
+ortak MCG cache'i, `results/01_balanced_training/checkpoints` ve
+`results/08_danet/adapter_training` altındaki beş COVERAGE adaptörü.
+Özelleştirme gerekirse her iki komuta da aynı `--columbia-audit`,
+`--adapter-root`, `--baseline-root`, `--checkpoint-dir` veya `--mcg-root`
+seçeneklerini verin. Farklı bir Columbia cache etiketi için §19'daki
+`COLUMBIA_MCG_CACHE_TAG` ayarını aynen koruyun. Ön kontrolü geçmeden
+başlamaz; checkpoint eğitmez, MCG üretmez, COVERAGE çıktısına yazmaz.
+Sonuç dizinindeki `paired_pixel_f1.csv` iki referansa karşı 180 eşleştirilmiş
+görüntü farkını, `comparison.json` bunların ortalamasını ve iki metriği içerir.

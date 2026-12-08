@@ -1,16 +1,22 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from audit_danet_disk import imd_name
-from run_danet_edgecam import BASE_CONFIG, CONFIG, model_from_checkpoint
+from run_danet_edgecam import BASE_CONFIG, CONFIG, COLUMBIA, COVERAGE, compare, coverage_adapters, model_from_checkpoint
 from edge_finer_research.config import load_toml
+from edge_finer_research.data.manifest import sha256_file
+from edge_finer_research.models.checkpoints import save_checkpoint_atomic
 from edge_finer_research.models.danet_edgecam import ChannelAttention, DualAttention, PositionAttention
 from edge_finer_research.models.training import build_model
+from edge_finer_research.reporting.provenance import atomic_json, fingerprint
 
 
 class DANetTests(unittest.TestCase):
@@ -74,3 +80,74 @@ class DANetTests(unittest.TestCase):
             self.assertTrue(imd_name(name))
         for name in ("coverage_hifi_test", "01_balanced_training", ".git"):
             self.assertFalse(imd_name(name))
+
+    def test_columbia_reuse_binds_exact_coverage_adapters_and_balanced_cnn(self):
+        options = load_toml(CONFIG)["adapter"]
+        base_hash = "a" * 64
+        relevant = {"base_checkpoint_sha256": base_hash, "config_sha256": sha256_file(CONFIG),
+                    "shared_config_sha256": sha256_file(BASE_CONFIG)}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "adapter_training"
+            training = {**relevant, "settings": options, "pixel_masks_read_for_training": False}
+            atomic_json(root / "contract.json", training)
+            model = DualAttention(320, options["pam_query_chunk_size"])
+            paths, hashes = [], []
+            for epoch in range(1, 6):
+                path = root / "checkpoints" / f"epoch_{epoch:03d}.pt"
+                paths.append(path)
+                hashes.append(save_checkpoint_atomic({
+                    "epoch": epoch, "contract_sha256": fingerprint(training), "model_state": model.state_dict(),
+                }, path))
+            source = root.parent / COVERAGE
+            atomic_json(source / "completed.json", {"status": "completed", "total_epochs": 5})
+            atomic_json(source / "run_metadata.json", {
+                **relevant, "status": "completed", "cam_provider": "danet_edgecam", "adapter_checkpoint_sha256": hashes,
+            })
+            files, evidence = coverage_adapters(root, options, base_hash)
+            self.assertEqual(files, paths)
+            self.assertEqual(evidence["checkpoint_sha256"], hashes)
+            self.assertFalse(evidence["trained_in_this_run"])
+            with self.assertRaisesRegex(ValueError, "base_checkpoint_sha256"):
+                coverage_adapters(root, options, "b" * 64)
+            paths[-1].with_suffix(".pt.sha256").write_text("bad checksum", encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "epoch_005.pt"):
+                coverage_adapters(root, options, base_hash)
+
+    def test_columbia_cannot_fall_back_to_training(self):
+        with self.assertRaisesRegex(ValueError, "inference-only"):
+            compare(SimpleNamespace(dataset=COLUMBIA), None, None, None, None)
+
+    def test_columbia_reports_180_pairs_without_training_or_sop_replay(self):
+        rows = [SimpleNamespace(sample_id=str(index), label=int(index < 180)) for index in range(363)]
+        pixels = {row.sample_id: {"pixel_f1": 0.25} for row in rows if row.label}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "base.pt"
+            base.write_bytes(b"synthetic base")
+            manifest = root / "manifest.csv"
+            manifest.write_text("fixture", encoding="utf-8")
+            adapter = root / "adapter.pt"
+            adapter.write_bytes(b"synthetic adapter")
+            parents = {"paper_edgecam": root / "edge", "gda_cecam": root / "gda"}
+            inputs = (manifest, root, root, "test", "fake", rows, {}, root, root, {}, "gt",
+                      base, sha256_file(base), parents)
+            args = SimpleNamespace(dataset=COLUMBIA, output_root=root / "columbia")
+            reused = ([adapter], {"checkpoint_sha256": [sha256_file(adapter)]})
+            evaluations = [({"pixel_f1": 0.25, "iou": 0.2}, pixels)] * 2 + [
+                ({"pixel_f1": 0.5, "iou": 0.3}, {sid: {"pixel_f1": 0.5} for sid in pixels}),
+            ]
+            with patch.multiple("run_danet_edgecam",
+                                train_adapters=unittest.mock.Mock(), timed_sop_replay=unittest.mock.Mock(),
+                                apply_scientific_cam_profile=unittest.mock.Mock(return_value={}),
+                                stream_maps=unittest.mock.Mock(return_value=1.0), run_python=unittest.mock.Mock(),
+                                stage_output=unittest.mock.Mock(),
+                                verify_evaluation=unittest.mock.Mock(side_effect=evaluations)):
+                import run_danet_edgecam
+                compare(args, load_toml(BASE_CONFIG), load_toml(CONFIG)["adapter"], inputs, None, reused)
+                run_danet_edgecam.train_adapters.assert_not_called()
+                run_danet_edgecam.timed_sop_replay.assert_not_called()
+            report = (args.output_root / "comparison.md").read_text(encoding="utf-8")
+            self.assertIn("363 görüntü", report)
+            self.assertIn("180 manipüle", report)
+            self.assertEqual(report.count("+0.250000"), 2)
+            self.assertEqual(len((args.output_root / "paired_pixel_f1.csv").read_text().splitlines()), 181)
