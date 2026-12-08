@@ -1,4 +1,4 @@
-"""DANet-EdgeCAM: a bounded pilot and audited COVERAGE/Columbia comparisons."""
+"""DANet-EdgeCAM: a bounded pilot and audited, dataset-specific comparisons."""
 from __future__ import annotations
 
 import argparse
@@ -14,7 +14,7 @@ from PIL import Image
 from torch import nn
 from torch.utils.data import DataLoader
 
-from attention_inputs import REPO, SOP_EQ, SOP_SETTINGS, benchmark_rows, cache_paths, paths_for
+from attention_inputs import BENCHMARKS, REPO, SOP_EQ, SOP_SETTINGS, benchmark_rows, cache_paths, paths_for
 from attention_metrics import check_evaluation
 from attention_selection import save_checked_json
 from finer_cam_inputs import verify_cache
@@ -45,7 +45,13 @@ CONFIG = REPO / "configs/experiment_danet_edgecam.toml"
 VAL_MANIFEST = REPO / "manifests/casia_v2.csv"
 COVERAGE = "coverage_hifi_test"
 COLUMBIA = "columbia_full"
-DATASET_NAMES = {COVERAGE: "COVERAGE", COLUMBIA: "Columbia"}
+CASIA_V1 = "casia_v1_benchmark"
+CASIA_V2 = "casia_v2_val"
+CASIA = (CASIA_V1, CASIA_V2)
+DATASET_NAMES = {COVERAGE: "COVERAGE", COLUMBIA: "Columbia",
+                 CASIA_V1: "CASIAv1 — test (örtüşme biliniyor)", CASIA_V2: "CASIAv2 — doğrulama (test değil)"}
+OUTPUT_PREFIXES = {COVERAGE: "08_danet", COLUMBIA: "08_danet_columbia",
+                   CASIA_V1: "08_danet_casia_v1_benchmark", CASIA_V2: "08_danet_casia_v2_val"}
 METHODS = {"paper_edgecam": "EdgeCAM", "gda_cecam": "GDA-CECAM", "danet_edgecam": "DANet-EdgeCAM"}
 
 
@@ -226,9 +232,10 @@ def benchmark_inputs(args):
     args.results_root = args.baseline_root
     args.shared_results_root = RESULTS
     ledger = args.baseline_root / "00_metadata/baseline_bootstrap" / f"{args.dataset}.json"
-    if args.dataset == COLUMBIA:
+    if args.dataset in (COLUMBIA, CASIA_V1):
         # Default to the exact audit used by the existing balanced EdgeCAM run.
-        args.audit = (args.columbia_audit or Path(read_json(ledger)["source_audit"]["path"])).resolve()
+        explicit = args.columbia_audit if args.dataset == COLUMBIA else args.casia_audit
+        args.audit = (explicit or Path(read_json(ledger)["source_audit"]["path"])).resolve()
     else:
         args.audit = args.coverage_audit.resolve() if args.coverage_audit else None
     args.coverage_review_sha256 = None
@@ -236,8 +243,11 @@ def benchmark_inputs(args):
     rows, _, identities = benchmark_rows(args, manifest, images, masks, split, scope, audit)
     proposals, metadata = cache_paths(args, tag)
     cache = verify_cache(rows, images, proposals, metadata, args.mcg_root)
-    gt_hash = fingerprint({sid: record["gt_sha256"] for sid, record in identities.items()
-                           if record["gt_sha256"] is not None})
+    ground_truth = {sid: record["gt_sha256"] for sid, record in identities.items() if record["gt_sha256"] is not None}
+    if len(ground_truth) != BENCHMARKS[args.dataset][1]:
+        missing = next(row.sample_id for row in rows if row.label == 1 and row.sample_id not in ground_truth)
+        raise ValueError(f"{manifest}: incomplete fake GT cohort (first missing: {missing}; mask root: {masks})")
+    gt_hash = fingerprint(ground_truth)
     checkpoints = checkpoint_series(args.checkpoint_dir)
     hashes = [sha256_file(path) for path in checkpoints]
     require_fields(read_json(args.baseline_root / "02_edgecam/casia_v2_val/run_metadata.json"),
@@ -247,8 +257,9 @@ def benchmark_inputs(args):
     recorded = read_json(ledger)
     require_fields(recorded, {"mcg_cache": cache, "image_gt_sha256": fingerprint(identities),
                               "manifest_sha256": sha256_file(manifest), "checkpoint_sha256": hashes,
-                              "pixel_scope": scope, "source_audit": {"path": str(audit), "sha256": sha256_file(audit)}},
-                   "EdgeCAM baseline bootstrap")
+                              "pixel_scope": scope,
+                              **({"source_audit": {"path": str(audit), "sha256": sha256_file(audit)}} if audit else {})},
+                   str(ledger))
     parents = {}
     for method in ("paper_edgecam", "gda_cecam"):
         parent = output_for(args.baseline_root, method, args.dataset)
@@ -274,7 +285,7 @@ def benchmark_inputs(args):
 def coverage_adapters(root, options, base_hash):
     """Verify the archived training contract and the five files used by COVERAGE."""
     if options["epochs"] != 5:
-        raise ValueError("Columbia must reuse exactly the five existing COVERAGE adapter checkpoints")
+        raise ValueError("Inference must reuse exactly the five existing COVERAGE adapter checkpoints")
     contract_file = root / "contract.json"
     training = read_json(contract_file)
     expected = {"base_checkpoint_sha256": base_hash, "config_sha256": sha256_file(CONFIG),
@@ -302,6 +313,21 @@ def coverage_adapters(root, options, base_hash):
     }, str(source))
     return paths, {"coverage_cam_directory": str(source), "training_contract_sha256": sha256_file(contract_file),
                    "checkpoint_sha256": digests, "trained_in_this_run": False}
+
+
+def columbia_adapters(root, columbia_root, options, base_hash):
+    paths, source = coverage_adapters(root, options, base_hash)
+    cam = columbia_root / COLUMBIA
+    require_fields(read_json(cam / "completed.json"),
+                   {"status": "completed", "samples": 363, "total_epochs": 5}, str(cam / "completed.json"))
+    metadata_file = cam / "run_metadata.json"
+    metadata = read_json(metadata_file)
+    require_fields(metadata, {"status": "completed", "split": "test", "cam_provider": "danet_edgecam",
+                              "base_checkpoint_sha256": base_hash,
+                              "config_sha256": sha256_file(CONFIG), "shared_config_sha256": sha256_file(BASE_CONFIG),
+                              "adapter_checkpoint_sha256": source["checkpoint_sha256"]}, str(metadata_file))
+    return paths, {**source, "columbia_run_metadata": str(metadata_file),
+                   "columbia_run_metadata_sha256": sha256_file(metadata_file)}
 
 
 def verify_evaluation(cam, manifest, rows, split, scope, gt_hash, metadata):
@@ -401,8 +427,8 @@ def timed_sop_replay(cam, rows, masks, proposals, per_image):
 
 
 def compare(args, shared, options, inputs, device, reused_adapters=None):
-    if args.dataset == COLUMBIA and reused_adapters is None:
-        raise ValueError("Columbia is inference-only and requires verified COVERAGE adapters")
+    if args.dataset != COVERAGE and reused_adapters is None:
+        raise ValueError(f"{args.dataset} is inference-only and requires verified adapters")
     manifest, images, masks, split, scope, rows, identities, proposals, metadata, cache, gt, base, base_hash, parents = inputs
     if reused_adapters is None:
         pilot_record = read_json(args.pilot_report)
@@ -428,12 +454,23 @@ def compare(args, shared, options, inputs, device, reused_adapters=None):
         if source:
             require_fields(source, {"checkpoint_sha256": contract["adapter_checkpoint_sha256"]}, "COVERAGE adapters")
             contract["adapter_source"] = source
-        cam_seconds = stream_maps(shared, options, args, device, cam, rows, images, base, paths, contract)
+        streaming_options = options
+        if args.dataset in CASIA:
+            edge_metadata_path = parents["paper_edgecam"] / "run_metadata.json"
+            threshold = read_json(edge_metadata_path).get("final_threshold")
+            if type(threshold) not in (int, float) or not 0 < threshold <= 1:
+                raise ValueError(f"Missing or invalid pre-SOP pixel threshold: {edge_metadata_path}")
+            streaming_options = {**options, "pre_sop_pixel_threshold": threshold}
+            contract.update(dataset=args.dataset, mask_scope=scope, sop_settings={**SOP_SETTINGS, "scoring": SOP_EQ},
+                            pre_sop_pixel_threshold=threshold)
+        cam_seconds = stream_maps(shared, streaming_options, args, device, cam, rows, images, base, paths, contract)
         sop, evaluation = stage_directory(cam, ""), stage_directory(cam, "evaluation")
         common = ["--manifest", manifest, "--split", split]
         if not (sop / "completed.json").is_file():
             run_python("apply_sop.py", *common, "--fused-cam-dir", cam, "--proposal-dir", proposals,
                        "--proposal-metadata-dir", metadata, "--proposal-format", "mcg_hwk", "--output-dir", sop,
+                       "--expected-count", SOP_SETTINGS["expected_count"], "--kernel-size", SOP_SETTINGS["kernel_size"],
+                       "--iterations", SOP_SETTINGS["morphology_iterations"],
                        "--recover-interrupted", *(["--resume"] if sop.exists() else []))
         stage_output(evaluation, "evaluation_provenance.json", True, "evaluate.py", *common, "--mask-root", masks,
                      "--prediction-dir", sop, "--image-predictions", cam / "image_predictions.csv",
@@ -441,9 +478,8 @@ def compare(args, shared, options, inputs, device, reused_adapters=None):
                      "--strict-benchmark", "--report-provenance", log=args.output_root / "evaluate.log")
         statistics, per_image = {}, {}
         expected_pixels = {row.sample_id for row in rows if row.label == 1}
-        if len(rows) != (363 if args.dataset == COLUMBIA else 200) or len(expected_pixels) != (
-            180 if args.dataset == COLUMBIA else 100
-        ):
+        real_count, fake_count = BENCHMARKS[args.dataset]
+        if len(rows) != real_count + fake_count or len(expected_pixels) != fake_count:
             raise ValueError(f"Unexpected cohort size: {args.dataset}")
         for method, path in {**parents, "danet_edgecam": cam}.items():
             results, pixels = verify_evaluation(path, manifest, rows, split, scope, gt, metadata)
@@ -462,13 +498,14 @@ def compare(args, shared, options, inputs, device, reused_adapters=None):
                         "higher": sum(row[key] > 0 for row in paired), "tie": sum(row[key] == 0 for row in paired),
                         "lower": sum(row[key] < 0 for row in paired)} for key in paired[0] if key != "sample_id"}
         train_seconds = None if source else math.fsum(load_checkpoint(path)["metrics"]["seconds"] for path in paths)
-        atomic_json(args.output_root / "comparison.json", {"dataset": args.dataset, "previously_inspected": True,
+        atomic_json(args.output_root / "comparison.json", {"dataset": args.dataset, "split": split,
+                    "previously_inspected": True,
                     "image_samples": len(rows), "pixel_samples": len(expected_pixels),
                     "metrics": statistics, "paired_pixel_f1": deltas, "danet_train_seconds": train_seconds,
                     "danet_recorded_cam_seconds": cam_seconds, "protocol": contract,
                     "timing_scope": ("same read-only SOP plus pixel scoring replay, including reads; excludes CAM/MCG/training"
                                      if args.dataset == COVERAGE else None)})
-        lines = [f"# {DATASET_NAMES[args.dataset]} — daha önce incelenmiş test kümesi", "",
+        lines = [f"# {DATASET_NAMES[args.dataset]}" + (" — daha önce incelenmiş test kümesi" if split == "test" else ""), "",
                  f"{len(rows)} görüntü; piksel metrikleri aynı {len(expected_pixels)} manipüle görüntü üzerinde.", ""]
         if args.dataset == COVERAGE:
             lines += ["| Yöntem | P-F1 | IoU | SOP + piksel değerlendirme (s) |", "|---|---:|---:|---:|"]
@@ -483,7 +520,9 @@ def compare(args, shared, options, inputs, device, reused_adapters=None):
         lines.append("")
         if args.dataset == COVERAGE:
             lines.append("Süreler aynı salt-okunur SOP tekrarının süreleridir; disk cache'i etkileyebilir.")
-        lines += [("DANet yeni eğitim yapmadı; COVERAGE'ın beş adaptör checkpoint'i yeniden kullanıldı."
+        lines += [("DANet yeni eğitim yapmadı; Columbia'da kullanılan beş adaptör yeniden kullanıldı."
+                   if args.dataset in CASIA else
+                   "DANet yeni eğitim yapmadı; COVERAGE'ın beş adaptör checkpoint'i yeniden kullanıldı."
                    if source else f"DANet ek eğitim: {train_seconds:.1f} s."),
                   f"DANet kayıtlı CAM süresi: {cam_seconds:.1f} s (kesintili adım eksik olabilir).",
                   "DANet: donmuş epoch 100 + 5 adaptör checkpoint'i; referanslar 100 CNN checkpoint'i.",
@@ -496,8 +535,8 @@ def compare(args, shared, options, inputs, device, reused_adapters=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("pilot", "verify-only", "coverage", "columbia"))
-    parser.add_argument("--dataset", choices=(COVERAGE, COLUMBIA), help="Dataset for verify-only")
+    parser.add_argument("stage", choices=("pilot", "verify-only", "coverage", "columbia", "casia"))
+    parser.add_argument("--dataset", choices=tuple(DATASET_NAMES), help="Dataset for verify-only or casia")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--pilot-batch", type=int, default=2)
     parser.add_argument("--pilot-base", type=Path)
@@ -507,15 +546,20 @@ def main():
     parser.add_argument("--checkpoint-dir", type=Path, default=BALANCED)
     parser.add_argument("--coverage-audit", type=Path)
     parser.add_argument("--columbia-audit", type=Path, help="Defaults to the balanced benchmark's recorded audit")
+    parser.add_argument("--casia-audit", type=Path, help="CASIAv1 receipt; defaults to the balanced benchmark's audited source")
     parser.add_argument("--adapter-root", type=Path, default=RESULTS / "08_danet/adapter_training")
+    parser.add_argument("--columbia-root", type=Path, default=RESULTS / "08_danet_columbia",
+                        help="Completed Columbia DANet output whose weights CASIA must reuse")
     parser.add_argument("--mcg-root", type=Path, default=Path.home() / "edgecam_tools/mcg/pre-trained")
     parser.add_argument("--train-manifest", type=Path, default=VAL_MANIFEST)
     parser.add_argument("--train-image-root", type=Path, default=Path.home() / "edgecam_data/datasets/CASIA2_corrected/casia")
     args = parser.parse_args()
-    if args.dataset is not None and args.stage != "verify-only":
-        parser.error("--dataset is only supported for verify-only; use coverage or columbia to run")
+    if args.stage == "casia" and args.dataset not in CASIA:
+        parser.error("casia requires --dataset casia_v1_benchmark or --dataset casia_v2_val")
+    if args.dataset is not None and args.stage not in ("verify-only", "casia"):
+        parser.error("--dataset is only supported for verify-only or casia")
     args.dataset = args.dataset or (COLUMBIA if args.stage == "columbia" else COVERAGE)
-    output_prefix = "08_danet_columbia" if args.dataset == COLUMBIA else "08_danet"
+    output_prefix = OUTPUT_PREFIXES[args.dataset]
     args.output_root = args.output_root or RESULTS / output_prefix
     args.baseline_root = args.baseline_root.resolve()
     args.checkpoint_dir = args.checkpoint_dir.absolute()
@@ -523,8 +567,9 @@ def main():
     if (args.output_root.parent != RESULTS or not args.output_root.name.startswith(output_prefix)
             or args.output_root != args.output_root.resolve()):
         parser.error(f"Use a separate, nonlinked results/{output_prefix}* output directory")
-    if args.dataset == COVERAGE and args.output_root.name.startswith("08_danet_columbia"):
-        parser.error("COVERAGE cannot write to the Columbia output tree")
+    if any(args.output_root.name.startswith(prefix) and tag != args.dataset
+           for tag, prefix in OUTPUT_PREFIXES.items() if tag != COVERAGE):
+        parser.error("Output destination belongs to another dataset")
     for path in (args.output_root / "adapter_training", args.output_root / args.dataset,
                  *(stage_directory(args.output_root / args.dataset, s) for s in ("", "evaluation"))):
         if path != path.resolve():
@@ -535,11 +580,17 @@ def main():
     if args.stage != "pilot":
         try:
             inputs = benchmark_inputs(args)
-            if args.dataset == COLUMBIA:
+            if args.dataset != COVERAGE:
                 adapter_root = args.adapter_root.resolve()
                 if adapter_root.is_relative_to(args.output_root):
-                    raise ValueError(f"Adapter inputs must be outside Columbia outputs: {adapter_root}")
-                reused_adapters = coverage_adapters(adapter_root, options, inputs[-2])
+                    raise ValueError(f"Adapter inputs must be outside dataset outputs: {adapter_root}")
+                if args.dataset in CASIA:
+                    columbia_root = args.columbia_root.resolve()
+                    if columbia_root == args.output_root or columbia_root.is_relative_to(args.output_root):
+                        raise ValueError(f"Columbia inputs must be outside CASIA outputs: {columbia_root}")
+                    reused_adapters = columbia_adapters(adapter_root, columbia_root, options, inputs[-2])
+                else:
+                    reused_adapters = coverage_adapters(adapter_root, options, inputs[-2])
         except (OSError, ValueError, KeyError, RuntimeError) as error:
             parser.exit(2, f"{DATASET_NAMES[args.dataset]} preflight blocked: {error}\n")
         if args.stage == "verify-only":

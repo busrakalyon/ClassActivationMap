@@ -10,7 +10,10 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from audit_danet_disk import imd_name
-from run_danet_edgecam import BASE_CONFIG, CONFIG, COLUMBIA, COVERAGE, compare, coverage_adapters, model_from_checkpoint
+from run_danet_edgecam import (
+    BASE_CONFIG, CASIA_V1, CASIA_V2, CONFIG, COLUMBIA, COVERAGE, columbia_adapters, compare, coverage_adapters,
+    model_from_checkpoint,
+)
 from edge_finer_research.config import load_toml
 from edge_finer_research.data.manifest import sha256_file
 from edge_finer_research.models.checkpoints import save_checkpoint_atomic
@@ -114,8 +117,27 @@ class DANetTests(unittest.TestCase):
                 coverage_adapters(root, options, base_hash)
 
     def test_columbia_cannot_fall_back_to_training(self):
-        with self.assertRaisesRegex(ValueError, "inference-only"):
-            compare(SimpleNamespace(dataset=COLUMBIA), None, None, None, None)
+        for dataset in (COLUMBIA, CASIA_V1, CASIA_V2):
+            with self.subTest(dataset=dataset), self.assertRaisesRegex(ValueError, "inference-only"):
+                compare(SimpleNamespace(dataset=dataset), None, None, None, None)
+
+    def test_casia_reuse_must_match_completed_columbia(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cam = root / COLUMBIA
+            base_hash, digests = "a" * 64, ["b" * 64] * 5
+            source = {"checkpoint_sha256": digests, "trained_in_this_run": False}
+            metadata = {"status": "completed", "split": "test", "cam_provider": "danet_edgecam",
+                        "base_checkpoint_sha256": base_hash, "config_sha256": sha256_file(CONFIG),
+                        "shared_config_sha256": sha256_file(BASE_CONFIG), "adapter_checkpoint_sha256": digests}
+            atomic_json(cam / "completed.json", {"status": "completed", "samples": 363, "total_epochs": 5})
+            atomic_json(cam / "run_metadata.json", metadata)
+            with patch("run_danet_edgecam.coverage_adapters", return_value=([root / "weights.pt"], source)):
+                _, provenance = columbia_adapters(root, root, {}, base_hash)
+                self.assertEqual(provenance["columbia_run_metadata_sha256"], sha256_file(cam / "run_metadata.json"))
+                atomic_json(cam / "run_metadata.json", {**metadata, "adapter_checkpoint_sha256": ["c" * 64] * 5})
+                with self.assertRaisesRegex(ValueError, "adapter_checkpoint_sha256"):
+                    columbia_adapters(root, root, {}, base_hash)
 
     def test_columbia_reports_180_pairs_without_training_or_sop_replay(self):
         rows = [SimpleNamespace(sample_id=str(index), label=int(index < 180)) for index in range(363)]

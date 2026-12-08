@@ -1725,3 +1725,31 @@ seçeneklerini verin. Farklı bir Columbia cache etiketi için §19'daki
 başlamaz; checkpoint eğitmez, MCG üretmez, COVERAGE çıktısına yazmaz.
 Sonuç dizinindeki `paired_pixel_f1.csv` iki referansa karşı 180 eşleştirilmiş
 görüntü farkını, `comparison.json` bunların ortalamasını ve iki metriği içerir.
+
+### 20.5 Eğitim yapmadan CASIAv1 test ve CASIAv2 doğrulama
+
+```bash
+cd "$HOME/Desktop/ClassActivationMap"
+source .venv/bin/activate
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+for dataset in casia_v1_benchmark casia_v2_val; do
+  python scripts/run_danet_edgecam.py verify-only --dataset "$dataset" &&
+  python scripts/run_danet_edgecam.py casia --dataset "$dataset" --device cuda:0
+done
+python scripts/build_all_results.py
+```
+
+CASIA sonuçları `results/08_danet_casia_v1_benchmark/` ve
+`results/08_danet_casia_v2_val/` altına ayrı yazılır. Ön kontrol,
+COVERAGE’dan alınan beş adaptörü ve donmuş CNN’i, Columbia tamamlanma
+kaydındaki SHA-256 değerlerine bağlar. CASIAv1 kendi onaylı audit ve
+ortak CASIA MCG cache’ini (1.720/920), CASIAv2 kendi validation
+manifest ve cache’ini (901/219) kullanır. CNN ve adaptör eğitimi veya MCG
+üretimi yapılmaz. Mevcut dengeli EdgeCAM/GDA sonuçları aynı manifest,
+GT, checkpoint ve SOP ile hash üzerinden doğrulanır. CASIAv1plus,
+IMD2020 ve NIST16 bu komutla çalıştırılmaz.
+
+`results/00_metadata/all_results.md` kayıtlı eski/dengeli, DANet ve
+karekök SOP metriklerini bir araya getirir; eksik ölçümler `Test edilmedi`
+olarak görünür. Alışılmadık adla saklanmış bir karekök ölçümünü
+`--sqrt-metrics casia_v2_val=results/YOL/metrics.json` ile ekleyebilirsiniz.
