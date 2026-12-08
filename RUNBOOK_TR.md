@@ -1614,3 +1614,92 @@ python scripts/retire_legacy_checkpoints.py --apply "$PLAN" --confirm-sha256 "$L
 Uygulama dengeli 1–100 serisini, validation checkpoint referansını ve
 eski dosyaların değişmediğini tekrar doğrular. Makbuz `00_metadata/`
 altına yazılır. Hiçbir dizin, veri seti, CAM, SOP, MCG veya metrik silinmez.
+
+## 20. DANet-EdgeCAM — yalnız COVERAGE
+
+[Fu vd., CVPR 2019, §3.2–3.4 ve Şekil 3](https://arxiv.org/pdf/1809.02983):
+paralel PAM (`HW×HW`) ve kanal dikkati (`C×C`), satır softmax'i,
+öğrenilebilir sıfır başlangıçlı ölçekler ve artık bağlantılar. Bu
+uyarlama `features.7` sonrasına (512 girişte 16×16, C=320) eklenir;
+iki dalın ortalaması başlangıçta donmuş sınıflandırıcının çıkışını
+korur. PAM, sorgu başına tüm anahtarlara bakar; 64 sorguluk parçalar
+backward'da yeniden hesaplanır. Bu, makalenin piksel denetimli
+segmentasyon eğitiminin tekrarı değildir.
+
+### 20.1 Ubuntu: disk ve çalışan işler (silmez)
+
+```bash
+cd "$HOME/Desktop/ClassActivationMap"
+source .venv/bin/activate
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+python scripts/audit_danet_disk.py | tee "$HOME/danet_disk_before_$(date -u +%Y%m%dT%H%M%SZ).log"
+```
+
+Denetim proje/veri disklerini, RAM'i, sonuç ve checkpoint boyutlarını,
+ortak MCG cache'ini, aynı kullanıcıya ait açık yolları ve IMD2020 ile
+ilişkili olası ara dizin/arşivleri listeler. Eşleşen süreç olmaması,
+IMD2020'nin durduğunu tek başına kanıtlamaz; terminal veya iş kuyruğu
+da kontrol edilmeli. Boyutlar diske ayrılan bayttır ve iç içe yollar
+toplanmamalıdır. Kesin silme listesi, açık dosya kontrolü, gerekçeler ve
+tahmini kazanım kullanıcı onayı olmadan uygulanmaz. Eski EdgeCAM/GDA
+sonuçlarını, metrikleri, config'leri, checkpoint'leri ve COVERAGE MCG
+cache'ini koruyun. Onaylı bir temizlik sonrasında tekrar
+`df -h -- "$PWD" "$HOME/edgecam_data"` ile gerçek boş alanı ölçün.
+
+### 20.2 Gerçek checkpoint ile GPU pilotu ve doğrulama
+
+Önce denetimi inceleyin ve diskte yeterli boş alan olduğunu doğrulayın.
+Pilot sentetik iki sınıf etiketiyle çalışır; dosyadaki CNN ağırlıklarını
+değiştirmez. GPU pilotunu tam eğitim batch'i ile çalıştırın:
+
+```bash
+DANET_OUT=results/08_danet
+BASE_CKPT=results/01_balanced_training/checkpoints/epoch_100.pt
+PILOT="$DANET_OUT/pilot_cuda_$(date -u +%Y%m%dT%H%M%SZ).json"
+python scripts/run_danet_edgecam.py pilot --device cuda:0 --pilot-batch 8 \
+  --pilot-base "$BASE_CKPT" --pilot-report "$PILOT"
+cat "$PILOT"
+python scripts/run_danet_edgecam.py verify-only
+```
+
+Başarı için iki dal ve PAM Q/K/V projeksiyonlarında geçerli gradyan,
+sıfır olmayan 512×512 EdgeCAM ve eğitim/CAM için ayrı CUDA allocated
+ve reserved tepe baytları beklenir. CPU pilotunda bu iki değer null;
+CPU kaydı COVERAGE işini başlatamaz. Ön kontrol §19'daki dengeli
+EdgeCAM ve GDA-CECAM kayıtlarını aynı 100 checkpoint, COVERAGE
+manifesti/GT, MCG accurate top-50 ve SOP Eq. 7–8 ile doğrular.
+Eksik veya değişmiş kanıtı kabul etmez ve MCG üretmez. İlk dizin,
+checkpoint veya audit yolu farklıysa `--baseline-root`,
+`--checkpoint-dir`, `--mcg-root` ve `--coverage-audit` seçenekleri
+vardır. Referans koşu kayıtları yoksa önce mevcut §19 COVERAGE
+artefaktlarını bulun ve doğrulayın; bu komut diğer yöntemleri
+başlatmaz. Checkpoint adı sıfır dolgulu değilse `BASE_CKPT` için kayıtlı
+100. epoch'un gerçek dosya adını kullanın.
+PAM bellek sınırına ulaşırsa config'deki `pam_query_chunk_size` değerini
+azaltıp GPU pilotunu yeni bir rapora tekrar alın; bu değişiklik her
+sorgunun anahtar kümesini veya softmax normalizasyonunu değiştirmez.
+
+### 20.3 Üç yöntem ve sonuç tablosu
+
+```bash
+python scripts/run_danet_edgecam.py coverage --device cuda:0 --pilot-report "$PILOT"
+cat "$DANET_OUT/comparison.md"
+```
+
+Aynı CASIAv2 train/val manifesti, ters frekans örneklemesi, seed 42,
+eğitim görüntü artırmaları ve ArcFace görüntü etiketli loss kullanılır.
+Yalnız yeni attention parametreleri, sabit AdamW ve beş epoch ile
+eğitilir (ayrıntılar `configs/experiment_danet_edgecam.toml`). CNN ve
+ArcFace donuktur; COVERAGE ne kayıp ne ayar seçimi için kullanılır.
+DANet, donmuş 100. epoch CNN + beş adaptör snapshot'ıyla aynı EdgeCAM
+projeksiyonu/katmanı ve 0.5 epoch kapısını kullanır. EdgeCAM/GDA'nın
+100 CNN snapshot'ıyla farkı nedeniyle bu saf dikkat ablation'ı değildir.
+Aynı komut adaptör eğitimi ve CAM'i kaldığı yerden sürdürür.
+
+Tablo P-F1, IoU ve her yöntemde aynı kapsamda ölçülen salt-okunur SOP
++ piksel değerlendirme süresini verir. MCG üretimi, CAM çıkarımı ve
+eğitim bu süreye dahil değildir. DANet eğitim/CAM süreleri ayrı
+kaydedilir; kesinti CAM süresinin bir bölümünü kayıtsız bırakabilir.
+SOP tekrarı eski ve yeni maskeler ile piksel sayılarını doğrular.
+`comparison.json` ve `paired_pixel_f1.csv` eşleştirilmiş farkları içerir.
+COVERAGE daha önce incelenmiş bir test kümesidir; kör test değildir.
