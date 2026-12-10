@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import runpy
 from pathlib import Path
 from typing import Any
 import io
@@ -10,7 +11,7 @@ import io
 import numpy as np
 
 from edge_finer_research.cams.streaming_fusion import write_json_atomic, write_npy_atomic
-from edge_finer_research.data.manifest import read_manifest
+from edge_finer_research.data.manifest import read_manifest, sha256_file
 from edge_finer_research.proposals.mcg import MCGNpzProposalProvider
 from edge_finer_research.proposals.sop import NpzProposalProvider, select_object_proposal
 from edge_finer_research.reporting.provenance import atomic_text
@@ -35,6 +36,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--recover-interrupted", action="store_true",
                         help="Recover the write window of a provenance-bound benchmark")
+    parser.add_argument("--sqrt-scorer", type=Path, help="Trusted original module exporting select_object_proposal")
+    parser.add_argument("--sqrt-scorer-sha256", help="Pinned hash of the original sqrt scorer")
     return parser.parse_args()
 
 
@@ -51,6 +54,11 @@ def read_completed_result(
 
 def main() -> None:
     args = parse_args()
+    scorer = select_object_proposal
+    if args.sqrt_scorer:
+        if sha256_file(args.sqrt_scorer) != args.sqrt_scorer_sha256:
+            raise ValueError(f"Original sqrt scorer checksum mismatch: {args.sqrt_scorer}")
+        scorer = runpy.run_path(str(args.sqrt_scorer))["select_object_proposal"]
     if args.expected_count != 50:
         raise ValueError("EdgeCAM SOP reconstruction requires exactly 50 proposals")
     if args.proposal_format == "mcg_hwk" and args.proposal_metadata_dir is None:
@@ -133,13 +141,19 @@ def main() -> None:
             if mcg_provider is not None
             else legacy_provider.get(row.sample_id)  # type: ignore[union-attr]
         )
-        result = select_object_proposal(
+        result = scorer(
             cam,
             proposals,
             expected_count=args.expected_count,
             kernel_size=args.kernel_size,
             iterations=args.iterations,
         )
+        if args.sqrt_scorer:
+            idx = result.proposal_index
+            if (not 0 <= idx < len(proposals) or result.scores.shape != (len(proposals),)
+                    or not np.isfinite(result.scores).all() or result.score != result.scores[idx]
+                    or not np.array_equal(result.mask, proposals[idx])):
+                raise ValueError("Original sqrt scorer returned an invalid score or a mask outside the fixed proposals")
         item = {
             "sample_id": row.sample_id,
             "proposal_index_zero_based": result.proposal_index,
@@ -188,10 +202,12 @@ def main() -> None:
         "expected_count": args.expected_count,
         "kernel_size": args.kernel_size,
         "morphology_iterations": args.iterations,
-        "scoring": "paper_eq_7_8_sum(proposal_boundary * continuous_fused_cam)",
+        "scoring": ("legacy_sqrt_sop" if args.sqrt_scorer else "paper_eq_7_8_sum(proposal_boundary * continuous_fused_cam)"),
         "ground_truth_used_for_selection": False,
         "image_label_used_for_selection": False,
     }
+    if args.sqrt_scorer:
+        summary["scorer_sha256"] = args.sqrt_scorer_sha256
     write_json_atomic(completed_path, summary)
     print(json.dumps(summary, indent=2))
 

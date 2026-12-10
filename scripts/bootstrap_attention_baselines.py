@@ -69,7 +69,11 @@ def run_baselines(args):
     if val_metadata.is_file():
         require_fields(read_json(val_metadata), {"checkpoint_sha256": checkpoint_sha}, "CASIAv2 validation checkpoint set")
     elif args.dataset != "casia_v2_val":
-        raise FileNotFoundError("Complete CASIAv2 validation EdgeCAM first to anchor the shared checkpoint hashes")
+        anchor = getattr(args, "checkpoint_anchor", None)
+        if not isolated or anchor is None:
+            raise FileNotFoundError("Complete CASIAv2 validation EdgeCAM first to anchor the shared checkpoint hashes")
+        require_fields(read_json(anchor), {"checkpoint_sha256": checkpoint_sha,
+                                         "checkpoint_dir": str(args.checkpoint_dir)}, str(anchor))
     shared_contract = {
         "format_version": 1, "split": split, "dataset": args.dataset, "samples": len(rows),
         "image_root": str(image_root), "manifest_path": str(manifest), "manifest_sha256": sha256_file(manifest),
@@ -201,6 +205,7 @@ def main():
     parser.add_argument("--isolated", action="store_true",
                         help="Use the generic bootstrap, never dispatch a legacy fixed-output runner")
     parser.add_argument("--checkpoint-dir", type=Path)
+    parser.add_argument("--checkpoint-anchor", type=Path, help="Optional hash-bound seed training certificate for isolated runs")
     parser.add_argument("--mcg-root", type=Path, default=Path.home() / "edgecam_tools/mcg/pre-trained")
     parser.add_argument("--matlab-bin", type=Path, default=Path.home() / "edgecam_tools/MATLAB/bin/matlab")
     parser.add_argument("--audit", type=Path)

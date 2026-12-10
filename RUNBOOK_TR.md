@@ -1753,3 +1753,41 @@ IMD2020 ve NIST16 bu komutla çalıştırılmaz.
 karekök SOP metriklerini bir araya getirir; eksik ölçümler `Test edilmedi`
 olarak görünür. Alışılmadık adla saklanmış bir karekök ölçümünü
 `--sqrt-metrics casia_v2_val=results/YOL/metrics.json` ile ekleyebilirsiniz.
+
+## 21. Eski eğitim protokolüyle üç seed
+
+```bash
+bash scripts/run_legacy_three_seeds.sh --plan
+bash scripts/run_legacy_three_seeds.sh
+```
+
+Plan salt okunurdur: eski seed'i `results/01_shared_training/` altında
+kayıtlı config, manifest ve eğitim metadata'sından doğrular. Model
+hâlâ varsa checkpoint ve tamamlanma kayıtlarını denetler. Yalnız
+aynı hash'lere bağlı, doğrulanmış sonuçları yeniden kullanır.
+Eski model yoksa o seed engelli kalır; kayıtlı protokol sağlamsa
+diğer iki seed bağımsız devam edebilir. Yeni TOML kopyalarında yalnız
+seed değişir. ImageNet başlangıç ağırlığı zaten yerel Torch cache'inde
+olmalıdır; betik indirme yapmaz. CNN'in 100 epoch eğitimi kaldığı yerden
+devam etmez; yarım bir deneme korunur ve sadece o seed için yeni
+`cnn_training/attempt-*` dizini açılır. DANet adaptörü epoch bazında devam eder.
+
+Veri ve MCG adayları oluşturulmaz. Gerektiğinde mevcut onaylı
+girdiyi örneğin `--audit columbia_full=/tam/yol/audit.json` ile verin.
+IMD2020 ve NIST16 doğrulanmadıkça ölçülmez. CNN ve DANet eğitimleri
+ters frekans örneklemesi kullanmaz. DANet her seed'in donmuş son
+CNN checkpoint'iyle, yalnız görüntü etiketleriyle beş adaptör epoch'u
+eğitir ve aynı ağırlıkları o seed'in bütün veri kümelerinde kullanır.
+
+Karekök SOP'nin özgün formülü/çalıştırıcısı bu çalışma ağacında yoktur.
+Özgün deneyin Python skorlayıcısı varsa aynı komuta `--sqrt-scorer /tam/yol/original.py`
+ekleyin. Bu güvenilir dosya, mevcut `select_object_proposal` ile aynı
+imzayı ve `SOPResult` sözleşmesini sunmalıdır; CAM ve sabit MCG maskeleri
+dışında görüntü etiketi veya piksel GT aktarılmaz. Kaynak SHA-256'sı
+kaydedilir. Kaynak sağlanmazsa ayrı karekök satırı boş kalır.
+
+Loglar: `results/09_legacy_three_seeds/logs/attempt-*.log`; seed/benchmark
+logları ve çıktıları `results/09_legacy_three_seeds/seed_*/` altında.
+Toplu raporlar: `results/raporlar/eski_protokol_uc_seed.md` ve `.csv`.
+Eksik işler nedeniyle koşu sonunda çıkış kodu 1 olabilir; hazır bağımsız
+aşamalar ve tamamlanan metrikler yine kaydedilir.

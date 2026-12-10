@@ -160,7 +160,7 @@ def pilot(shared, options, device, batch_size, base=None):
             hook.remove()
 
 
-def train_adapters(shared, options, args, base, base_hash, device):
+def train_adapters(shared, options, args, base, base_hash, device, *, balanced=True, shared_config=BASE_CONFIG):
     manifest = args.train_manifest.resolve()
     rows = read_manifest(manifest)
     train, val = ([row for row in rows if row.split == split] for split in ("train", "val"))
@@ -173,10 +173,12 @@ def train_adapters(shared, options, args, base, base_hash, device):
         raise ValueError("CASIAv2 val must contain both classes")
     contract = {"train_manifest": str(manifest), "train_manifest_sha256": sha256_file(manifest),
                 "base_checkpoint_sha256": base_hash, "config_sha256": sha256_file(CONFIG),
-                "shared_config_sha256": sha256_file(BASE_CONFIG), "implementation_sha256": implementation(),
+                "shared_config_sha256": sha256_file(shared_config), "implementation_sha256": implementation(),
                 "image_root": str(root), "train_samples": len(train), "val_samples": len(val),
                 "settings": options, "pixel_masks_read_for_training": False, "torch": str(torch.__version__),
                 "gpu": torch.cuda.get_device_name(device)}
+    if not balanced:
+        contract["training_sampler"] = "uniform_shuffle"
     output = args.output_root / "adapter_training"
     save_checked_json(output / "contract.json", contract)
     contract_hash = fingerprint(contract)
@@ -203,8 +205,8 @@ def train_adapters(shared, options, args, base, base_hash, device):
         start = time.perf_counter()
         seed = options["seed"] + epoch - 1
         seed_everything(seed)
-        sampler, _ = training_sampler(train, balanced=True, seed=seed)
-        loader = DataLoader(dataset, batch_size=options["batch_size"], sampler=sampler)
+        sampler, _ = training_sampler(train, balanced=balanced, seed=seed)
+        loader = DataLoader(dataset, batch_size=options["batch_size"], sampler=sampler, shuffle=sampler is None)
         total = 0.0
         model.train()
         for images, labels, _ in loader:
